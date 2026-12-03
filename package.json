@@ -11,6 +11,7 @@
     "generate": "spacetime generate --lang typescript --out-dir src/module_bindings --module-path spacetimedb",
     "publish:cloud": "spacetime publish rps-10-b7hi9 --module-path spacetimedb --server maincloud --yes=remote,migrate < /dev/null",
     "publish:local": "spacetime publish rps10 --module-path spacetimedb --server local --yes=remote,migrate < /dev/null",
+    "publish:test": "spacetime publish rps10-test-b7hi9 --module-path spacetimedb --server maincloud --yes=remote,migrate,break-clients < /dev/null",
     "publish:cloud:breaking": "spacetime publish rps-10-b7hi9 --module-path spacetimedb --server maincloud --yes=remote,migrate,break-clients < /dev/null",
     "release:check": "npm test && tsc --noEmit && vite build && npm run publish:local",
     "backup": "sh scripts/backup.sh"
