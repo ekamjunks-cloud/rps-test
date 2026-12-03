@@ -9,6 +9,7 @@ import { burstAt, vibrate, winEffect, setReducedMotion, setVibration } from './f
 import { drawResultCard, type CardFormat } from './card';
 import { tierOf, nextTier, tierBadge, TIERS, ACHIEVEMENTS, achievementOf, achIcon, today, msToNextDay, msToSeasonEnd, seasonName, shortTime } from './ranks';
 import { addSprite } from './sprite';
+import { initTeam, teamSync, openTeamPopup, joinTeamFromLink } from './team';
 import {
   ITEM, ITEMS, COINS, XP, XP_MULT, COIN_MULT, K_STEPS, REACTION_SLOTS, PHRASE_SLOTS, levelOf, nameOf, descOf, itemsOf, KIND_LABEL, avatarHtml, reactionSvg, reactionName,
   ticketHtml, titleHtml, backHtml, skinTrio, itemArt, ROAD, nextUnlock, reactionsInPack, phrasesInPack, xpForLevel, type ItemKind,
@@ -54,6 +55,7 @@ const MODE_ICONS = {
   mRanked: svg24('<path d="M7 4h10v4a5 5 0 0 1-10 0Z M5 5H3v2a3 3 0 0 0 3 3 M19 5h2v2a3 3 0 0 1-3 3 M12 13v4 M8 20h8"/>'),
   mCasual: svg24('<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17 M12 3.5c2.5 2.4 3.6 5.2 3.6 8.5s-1.1 6.1-3.6 8.5 M12 3.5C9.5 5.9 8.4 8.7 8.4 12s1.1 6.1 3.6 8.5" stroke-width="2"/>'),
   mFriend: svg24('<circle cx="9" cy="8" r="3.2"/><path d="M3 19c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5"/><circle cx="17" cy="9" r="2.4" stroke-width="2"/><path d="M16.5 13.6c2.6.2 4.5 2 4.5 4.6" stroke-width="2"/>'),
+  mTeam: svg24('<circle cx="7" cy="8" r="2.6"/><circle cx="17" cy="8" r="2.6"/><path d="M2.5 18c0-2.7 2-4.5 4.5-4.5s4.5 1.8 4.5 4.5 M12.5 18c0-2.7 2-4.5 4.5-4.5s4.5 1.8 4.5 4.5"/>'),
   mBot: svg24('<rect x="4.5" y="8" width="15" height="11" rx="3.5"/><path d="M12 4v4 M9 13h.01 M15 13h.01 M2.5 13v2.5 M21.5 13v2.5" stroke-width="2.4"/>'),
   lock: svg24('<rect x="5" y="11" width="14" height="9" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
 };
@@ -222,7 +224,8 @@ async function connect() {
         .subscribe([tables.myPlayer, tables.myMatch, tables.myMatchHand, tables.myMatchLog, tables.myTransfer, tables.leaderboard, tables.myMatchChat,
           tables.myStats, tables.myHistory, tables.myAchievements, tables.seasonInfo, tables.dailyStats,
           tables.myFriends, tables.myInvites, tables.watchGame, tables.watchLog,
-          tables.myItems, tables.serverInfo, tables.weeklyBoard, tables.myRank, tables.friendsBoard, tables.myRecent, tables.playerProfile, tables.myWarning]);
+          tables.myItems, tables.serverInfo, tables.weeklyBoard, tables.myRank, tables.friendsBoard, tables.myRecent, tables.playerProfile, tables.myWarning,
+          tables.myTeamMatch, tables.myTeamSeats, tables.myTeamHand, tables.myTeamLog, tables.myTeamTalk, tables.myTeamRoom, tables.myTeamInvites]);
     })
     .onAutomaticReconnect(() => { if (my === gen) { net(null); watchForUpdate(); } })
     .onDisconnect(() => { if (my === gen && connected) net('Reconnecting…'); })
@@ -254,7 +257,8 @@ async function connect() {
   for (const t of [conn.db.myPlayer, conn.db.myMatch, conn.db.myMatchHand, conn.db.myMatchLog, conn.db.myTransfer, conn.db.leaderboard, conn.db.myMatchChat,
     conn.db.myStats, conn.db.myHistory, conn.db.myAchievements, conn.db.seasonInfo, conn.db.dailyStats,
     conn.db.myFriends, conn.db.myInvites, conn.db.watchGame, conn.db.watchLog,
-    conn.db.myItems, conn.db.serverInfo, conn.db.weeklyBoard, conn.db.myRank, conn.db.friendsBoard, conn.db.myRecent, conn.db.playerProfile, conn.db.myWarning] as any[]) {
+    conn.db.myItems, conn.db.serverInfo, conn.db.weeklyBoard, conn.db.myRank, conn.db.friendsBoard, conn.db.myRecent, conn.db.playerProfile, conn.db.myWarning,
+    conn.db.myTeamMatch, conn.db.myTeamSeats, conn.db.myTeamHand, conn.db.myTeamLog, conn.db.myTeamTalk, conn.db.myTeamRoom, conn.db.myTeamInvites] as any[]) {
     t.onInsert(changed); t.onDelete(changed);
     if (typeof t.onUpdate === 'function') t.onUpdate(changed);
   }
@@ -296,6 +300,8 @@ async function afterConnect() {
     const err = await joinFromLink(code);
     if (err) notice = err;
   }
+  const teamErr = await joinTeamFromLink(); // a 2v2 invite link: straight into the team room
+  if (teamErr) notice = teamErr;
   sync();
 }
 
@@ -383,6 +389,7 @@ function sync() {
     return;
   }
   if (G) leaveGameScreen();
+  if (teamSync()) return; // a 2v2 match, its end screen, or a team room
   checkWarning();
   setTrack('lobby');
   if (me.watching) { renderWatch(); return; }
@@ -725,7 +732,37 @@ const MODE_HINT: Record<Mode, string> = {
   practice: 'against a bot, half XP and coins',
 };
 const MODE_NAME_SHORT: Record<Mode, string> = { ranked: 'Ranked', casual: 'Unranked', friend: 'Friend', practice: 'Practice' };
+// 1v1 or 2v2: a switch above the tiles. The game remembers the side used last.
+type Side = '1v1' | '2v2';
+type Mode2 = 'team' | 'bots';
+let side: Side = store.get('rps10_side') === '2v2' ? '2v2' : '1v1';
+let mode2: Mode2 = store.get('rps10_mode2') === 'bots' ? 'bots' : 'team';
+const MODE2_HINT: Record<Mode2, string> = {
+  team: '<b>Team room:</b> you and friends, bots fill empty seats',
+  bots: '<b>Vs bots:</b> you and a bot teammate against 2 bots, half XP and coins',
+};
 function renderModes() {
+  document.querySelectorAll<HTMLButtonElement>('#sideSw [data-side]').forEach(b => {
+    b.classList.toggle('on', b.dataset.side === side);
+    b.setAttribute('aria-selected', String(b.dataset.side === side));
+  });
+  $('modes').classList.toggle('hide', side === '2v2');
+  $('modes2').classList.toggle('hide', side !== '2v2');
+  if (side === '2v2') {
+    const locked2 = !me.practiceDone;
+    document.querySelectorAll<HTMLButtonElement>('#modes2 [data-mode2]').forEach(b => {
+      if (b.dataset.mode2 === 'quick') return;
+      const on = b.dataset.mode2 === mode2;
+      b.classList.toggle('on', on && !locked2);
+      b.setAttribute('aria-selected', String(on));
+      b.disabled = locked2;
+    });
+    $('modeHint').innerHTML = locked2 ? 'Finish one practice match to unlock <b>2v2</b>' : MODE2_HINT[mode2];
+    $('quickIc').innerHTML = PLAY;
+    $('quickTx').textContent = 'PLAY 2V2';
+    $('btnQuick').classList.toggle('locked', locked2 || (maintOn() && mode2 === 'team'));
+    return;
+  }
   const locked = !me.practiceDone;
   const shown: Mode = locked && (mode === 'ranked' || mode === 'casual') ? 'practice' : mode;
   document.querySelectorAll<HTMLButtonElement>('#modes [data-mode]').forEach(b => {
@@ -741,6 +778,21 @@ function renderModes() {
   const maint = maintOn() && (mode === 'ranked' || mode === 'casual' || mode === 'friend');
   $('btnQuick').classList.toggle('locked', maint);
 }
+$('sideSw').addEventListener('click', (e: Event) => {
+  const b = (e.target as HTMLElement).closest('[data-side]') as HTMLButtonElement | null;
+  if (!b) return;
+  side = b.dataset.side as Side;
+  store.set('rps10_side', side);
+  $('lobbyErr').textContent = '';
+  renderModes();
+});
+$('modes2').addEventListener('click', (e: Event) => {
+  const b = (e.target as HTMLElement).closest('[data-mode2]') as HTMLButtonElement | null;
+  if (!b || b.disabled || b.dataset.mode2 === 'quick') return;
+  mode2 = b.dataset.mode2 as Mode2;
+  store.set('rps10_mode2', mode2);
+  renderModes();
+});
 $('modes').addEventListener('click', (e: Event) => {
   const b = (e.target as HTMLElement).closest('[data-mode]') as HTMLButtonElement | null;
   if (!b || b.disabled) return;
@@ -751,6 +803,12 @@ $('modes').addEventListener('click', (e: Event) => {
 $('btnQuick').onclick = () => {
   $('lobbyErr').textContent = '';
   dismissed = null;
+  if (side === '2v2') {
+    if (!me.practiceDone) { homeMsg('Finish one practice match first'); return; }
+    if (mode2 === 'bots') return void call('startTeamBots');
+    if (ONLINE_NEEDS_ACCOUNT && me.isGuest) return void startAccount();
+    return openTeamPopup();
+  }
   if (mode === 'practice') return void call('startPractice');
   if (mode === 'friend') {
     $('friendErr').textContent = ''; $('friendModal').classList.remove('hide');
@@ -1110,7 +1168,7 @@ function renderStats() {
     }).join('') + '</div>';
   } else {
     const hist = Array.from(conn.db.myHistory.iter()).sort((a, b) => (a.id < b.id ? 1 : -1));
-    const MODE: Record<string, string> = { ranked: 'Ranked', casual: 'Unranked', room: 'Friend', bot: 'Online · bot', practice: 'Practice', daily: 'Daily' };
+    const MODE: Record<string, string> = { ranked: 'Ranked', casual: 'Unranked', room: 'Friend', bot: 'Online · bot', practice: 'Practice', daily: 'Daily', team: '2v2', teambots: '2v2 · bots' };
     html = '<div class="hist">' + (hist.length ? hist.map(h => {
       const dots = [...h.outcomes].map((o, i) => `<i class="o${o}" title="Round ${i + 1}: ${h.cards[i] === '-' ? 'too slow' : KINDS['rps'.indexOf(h.cards[i]!)]}"></i>`).join('');
       const rc = h.ratingChange ? `<span class="${h.ratingChange > 0 ? 'up' : 'down'}">${h.ratingChange > 0 ? '+' : ''}${h.ratingChange}</span>` : '';
@@ -2493,7 +2551,7 @@ function renderFriends() {
   $('friendsSheetBody').innerHTML = html;
 }
 function friendsBadge() {
-  const n = Array.from(conn.db.myFriends.iter()).filter(f => f.state === 'in').length + Number(conn.db.myInvites.count());
+  const n = Array.from(conn.db.myFriends.iter()).filter(f => f.state === 'in').length + Number(conn.db.myInvites.count()) + Number(conn.db.myTeamInvites.count());
   $('friendsBadge').textContent = n ? String(Math.min(Number(n), 9)) : '';
 }
 $('btnFriends').onclick = () => {
@@ -2639,21 +2697,27 @@ $('endNameOpp').addEventListener('click', oppProfile);
 // invites from friends: a bar in the lobby, and a toast wherever you are
 let invitesSeen: Set<string> | null = null;
 function renderInvites() {
-  const inv = Array.from(conn.db.myInvites.iter());
-  const ids = inv.map(i => String(i.id));
-  if (invitesSeen) for (const i of inv) if (!invitesSeen.has(String(i.id))) { sfx.msg(); vibrate([20, 40, 20]); toast(`${i.fromName} invited you to play!`); }
+  const inv = [
+    ...Array.from(conn.db.myInvites.iter(), i => ({ ...i, team: false })),
+    ...Array.from(conn.db.myTeamInvites.iter(), i => ({ ...i, team: true })),
+  ];
+  const ids = inv.map(i => (i.team ? 't' : '') + String(i.id));
+  if (invitesSeen) for (const i of inv) if (!invitesSeen.has((i.team ? 't' : '') + String(i.id))) { sfx.msg(); vibrate([20, 40, 20]); toast(`${i.fromName} invited you to ${i.team ? 'a 2v2 team room' : 'play'}!`); }
   invitesSeen = new Set(ids);
   const bar = $('inviteBar');
   bar.classList.toggle('hide', !inv.length);
-  bar.innerHTML = inv.slice(0, 3).map(i => `<div class="inv">${avatarHtml(i.avatar, '', 30)}<span class="invTx"><b>${esc(i.fromName)}</b> invited you to a match</span>`
-    + `<button class="mini go" data-join="${esc(i.code)}">Join</button><button class="mini" data-dismiss="${i.id}" aria-label="Dismiss">✕</button></div>`).join('');
+  bar.innerHTML = inv.slice(0, 3).map(i => `<div class="inv">${avatarHtml(i.avatar, '', 30)}<span class="invTx"><b>${esc(i.fromName)}</b> invited you to ${i.team ? 'a 2v2 team room' : 'a match'}</span>`
+    + `<button class="mini go" data-${i.team ? 'tjoin' : 'join'}="${esc(i.code)}">Join</button><button class="mini" data-${i.team ? 'tdismiss' : 'dismiss'}="${i.id}" aria-label="Dismiss">✕</button></div>`).join('');
   friendsBadge();
 }
 $('inviteBar').addEventListener('click', async (e: Event) => {
   const t = e.target as HTMLElement;
   const join = t.closest('[data-join]') as HTMLElement | null, dis = t.closest('[data-dismiss]') as HTMLElement | null;
+  const tjoin = t.closest('[data-tjoin]') as HTMLElement | null, tdis = t.closest('[data-tdismiss]') as HTMLElement | null;
   if (join) { dismissed = null; homeMsg(''); const err = await joinFromLink(join.dataset.join!); if (err) homeMsg(err); }
   else if (dis) call('dismissInvite', { id: BigInt(dis.dataset.dismiss!) });
+  else if (tjoin) { homeMsg(''); call('joinTeamRoom', { code: tjoin.dataset.tjoin }); }
+  else if (tdis) call('dismissTeamInvite', { id: BigInt(tdis.dataset.tdismiss!) });
 });
 
 // ---------- watching a friend ----------
@@ -2859,6 +2923,9 @@ if (import.meta.env.PROD) { setInterval(checkVersion, 5 * 60 * 1000); addEventLi
 if (import.meta.env.DEV) (window as any).__checkVersion = checkVersion;
 
 // ---------- boot ----------
+initTeam({
+  conn: () => conn, call, toast, show, showing, toLobby, esc, share, siteUrl: () => siteUrl(),
+});
 (async () => {
   // only wait for Firebase if this device was signed in with Google last time
   if (ACCOUNTS && store.get(GOOGLE_KEY)) {

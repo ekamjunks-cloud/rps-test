@@ -74,18 +74,26 @@ import ClaimNameReducer from "./claim_name_reducer";
 import ClaimTransferReducer from "./claim_transfer_reducer";
 import CloseRoomReducer from "./close_room_reducer";
 import CreateRoomReducer from "./create_room_reducer";
+import CreateTeamRoomReducer from "./create_team_room_reducer";
 import DeleteAccountReducer from "./delete_account_reducer";
 import DismissInviteReducer from "./dismiss_invite_reducer";
+import DismissTeamInviteReducer from "./dismiss_team_invite_reducer";
 import EquipReducer from "./equip_reducer";
 import FinishTutorialReducer from "./finish_tutorial_reducer";
 import ForfeitReducer from "./forfeit_reducer";
 import InviteFriendReducer from "./invite_friend_reducer";
+import InviteToTeamReducer from "./invite_to_team_reducer";
 import JoinCasualReducer from "./join_casual_reducer";
 import JoinQueueReducer from "./join_queue_reducer";
 import JoinRoomReducer from "./join_room_reducer";
+import JoinTeamRoomReducer from "./join_team_room_reducer";
 import LeaveGameReducer from "./leave_game_reducer";
 import LeaveQueueReducer from "./leave_queue_reducer";
+import LeaveTeamGameReducer from "./leave_team_game_reducer";
+import LeaveTeamMatchReducer from "./leave_team_match_reducer";
+import LeaveTeamRoomReducer from "./leave_team_room_reducer";
 import LockInReducer from "./lock_in_reducer";
+import MoveTeamSeatReducer from "./move_team_seat_reducer";
 import PrepareTransferReducer from "./prepare_transfer_reducer";
 import ReadyReducer from "./ready_reducer";
 import RematchReducer from "./rematch_reducer";
@@ -95,10 +103,18 @@ import ReportBugReducer from "./report_bug_reducer";
 import ReportPlayerReducer from "./report_player_reducer";
 import SelectCardReducer from "./select_card_reducer";
 import SendChatReducer from "./send_chat_reducer";
+import SendTeamTalkReducer from "./send_team_talk_reducer";
 import SetLoadoutReducer from "./set_loadout_reducer";
 import StartDailyReducer from "./start_daily_reducer";
 import StartPracticeReducer from "./start_practice_reducer";
+import StartTeamBotsReducer from "./start_team_bots_reducer";
+import StartTeamMatchReducer from "./start_team_match_reducer";
 import StopWatchingReducer from "./stop_watching_reducer";
+import TeamLockInReducer from "./team_lock_in_reducer";
+import TeamReadyReducer from "./team_ready_reducer";
+import TeamRematchReducer from "./team_rematch_reducer";
+import TeamReorderReducer from "./team_reorder_reducer";
+import TeamSelectReducer from "./team_select_reducer";
 import ViewProfileReducer from "./view_profile_reducer";
 import WatchFriendReducer from "./watch_friend_reducer";
 
@@ -138,6 +154,13 @@ import MyPlayerRow from "./my_player_table";
 import MyRankRow from "./my_rank_table";
 import MyRecentRow from "./my_recent_table";
 import MyStatsRow from "./my_stats_table";
+import MyTeamHandRow from "./my_team_hand_table";
+import MyTeamInvitesRow from "./my_team_invites_table";
+import MyTeamLogRow from "./my_team_log_table";
+import MyTeamMatchRow from "./my_team_match_table";
+import MyTeamRoomRow from "./my_team_room_table";
+import MyTeamSeatsRow from "./my_team_seats_table";
+import MyTeamTalkRow from "./my_team_talk_table";
 import MyTransferRow from "./my_transfer_table";
 import MyWarningRow from "./my_warning_table";
 import PlayerProfileRow from "./player_profile_table";
@@ -382,6 +405,55 @@ const tablesSchema = __schema({
     constraints: [
     ],
   }, MyStatsRow),
+  myTeamHand: __table({
+    name: 'my_team_hand',
+    indexes: [
+    ],
+    constraints: [
+    ],
+  }, MyTeamHandRow),
+  myTeamInvites: __table({
+    name: 'my_team_invites',
+    indexes: [
+    ],
+    constraints: [
+    ],
+  }, MyTeamInvitesRow),
+  myTeamLog: __table({
+    name: 'my_team_log',
+    indexes: [
+    ],
+    constraints: [
+    ],
+  }, MyTeamLogRow),
+  myTeamMatch: __table({
+    name: 'my_team_match',
+    indexes: [
+    ],
+    constraints: [
+    ],
+  }, MyTeamMatchRow),
+  myTeamRoom: __table({
+    name: 'my_team_room',
+    indexes: [
+    ],
+    constraints: [
+    ],
+  }, MyTeamRoomRow),
+  myTeamSeats: __table({
+    name: 'my_team_seats',
+    indexes: [
+    ],
+    constraints: [
+    ],
+  }, MyTeamSeatsRow),
+  myTeamTalk: __table({
+    name: 'my_team_talk',
+    indexes: [
+    ],
+    constraints: [
+    ],
+  }, MyTeamTalkRow),
   myTransfer: __table({
     name: 'my_transfer',
     indexes: [
@@ -482,18 +554,26 @@ const reducersSchema = __reducers(
   __reducerSchema("claim_transfer", ClaimTransferReducer),
   __reducerSchema("close_room", CloseRoomReducer),
   __reducerSchema("create_room", CreateRoomReducer),
+  __reducerSchema("create_team_room", CreateTeamRoomReducer),
   __reducerSchema("delete_account", DeleteAccountReducer),
   __reducerSchema("dismiss_invite", DismissInviteReducer),
+  __reducerSchema("dismiss_team_invite", DismissTeamInviteReducer),
   __reducerSchema("equip", EquipReducer),
   __reducerSchema("finish_tutorial", FinishTutorialReducer),
   __reducerSchema("forfeit", ForfeitReducer),
   __reducerSchema("invite_friend", InviteFriendReducer),
+  __reducerSchema("invite_to_team", InviteToTeamReducer),
   __reducerSchema("join_casual", JoinCasualReducer),
   __reducerSchema("join_queue", JoinQueueReducer),
   __reducerSchema("join_room", JoinRoomReducer),
+  __reducerSchema("join_team_room", JoinTeamRoomReducer),
   __reducerSchema("leave_game", LeaveGameReducer),
   __reducerSchema("leave_queue", LeaveQueueReducer),
+  __reducerSchema("leave_team_game", LeaveTeamGameReducer),
+  __reducerSchema("leave_team_match", LeaveTeamMatchReducer),
+  __reducerSchema("leave_team_room", LeaveTeamRoomReducer),
   __reducerSchema("lock_in", LockInReducer),
+  __reducerSchema("move_team_seat", MoveTeamSeatReducer),
   __reducerSchema("prepare_transfer", PrepareTransferReducer),
   __reducerSchema("ready", ReadyReducer),
   __reducerSchema("rematch", RematchReducer),
@@ -503,10 +583,18 @@ const reducersSchema = __reducers(
   __reducerSchema("report_player", ReportPlayerReducer),
   __reducerSchema("select_card", SelectCardReducer),
   __reducerSchema("send_chat", SendChatReducer),
+  __reducerSchema("send_team_talk", SendTeamTalkReducer),
   __reducerSchema("set_loadout", SetLoadoutReducer),
   __reducerSchema("start_daily", StartDailyReducer),
   __reducerSchema("start_practice", StartPracticeReducer),
+  __reducerSchema("start_team_bots", StartTeamBotsReducer),
+  __reducerSchema("start_team_match", StartTeamMatchReducer),
   __reducerSchema("stop_watching", StopWatchingReducer),
+  __reducerSchema("team_lock_in", TeamLockInReducer),
+  __reducerSchema("team_ready", TeamReadyReducer),
+  __reducerSchema("team_rematch", TeamRematchReducer),
+  __reducerSchema("team_reorder", TeamReorderReducer),
+  __reducerSchema("team_select", TeamSelectReducer),
   __reducerSchema("view_profile", ViewProfileReducer),
   __reducerSchema("watch_friend", WatchFriendReducer),
 );

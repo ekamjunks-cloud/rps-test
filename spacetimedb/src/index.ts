@@ -543,12 +543,98 @@ const watcher = table(
   { identity: t.identity().primaryKey(), target: t.identity().index('btree'), since: t.timestamp() }
 );
 
+// ---------- 2v2 team mode ("Crossfire") tables (all private) ----------
+// Seats 0 and 1 are team A, seats 2 and 3 are team B. Every card is compared with both opponents' cards.
+const teamGame = table(
+  { name: 'team_game' },
+  {
+    id: t.u64().primaryKey().autoInc(),
+    mode: t.string(),               // 'team' (people on both teams) | 'teambots' (one team is all bots: half rewards)
+    phase: t.string(),              // 'intro' | 'prep' | 'banner' | 'pick' | 'reveal' | 'result' | 'over'
+    seq: t.u32(),
+    deadline: t.timestamp(),
+    phaseMs: t.u32(),
+    round: t.u32(),
+    scoreA: t.u32(),
+    scoreB: t.u32(),
+    lastA: t.u32(),                 // points each team scores in the round on show
+    lastB: t.u32(),
+    lastSweep: t.i8(),              // -1, or the team (0 A, 1 B) that won all 4 match-ups this round
+    over: t.bool(),
+    winner: t.i8(),                 // -1 draw, 0 team A, 1 team B
+    reason: t.string(),             // 'points' | 'forfeit'
+    createdAt: t.timestamp(),
+  }
+);
+const teamSeat = table(
+  { name: 'team_seat' },
+  {
+    id: t.u64().primaryKey().autoInc(),
+    gameId: t.u64().index('btree'),
+    seat: t.u8(),
+    who: t.identity(),              // the player (for a bot that started as a bot: the host)
+    bot: t.bool(),                  // a bot plays this seat (from the start, or after the player left)
+    left: t.bool(),                 // the player left mid-match and a bot took over
+    name: t.string(),
+    ready: t.bool(),
+    sel: t.u64(),                   // selected card id, 0 = none
+    locked: t.bool(),
+    last: t.i8(),                   // card on show this round: NONE, MISSED or a kind
+    auto: t.bool(),                 // missed the turn: a random card was played
+    conn: t.bool(),
+    dc: t.timestamp(),              // when a disconnected player is replaced; epoch = connected
+    rematch: t.bool(),
+    xp: t.u32(),
+    coins: t.u32(),
+  }
+);
+const teamHand = table(
+  { name: 'team_hand' },
+  { id: t.u64().primaryKey().autoInc(), gameId: t.u64().index('btree'), seat: t.u8(), kind: t.u8(), pos: t.u32() }
+);
+const teamLog = table(
+  { name: 'team_log' },
+  {
+    id: t.u64().primaryKey().autoInc(), gameId: t.u64().index('btree'), n: t.u32(),
+    c0: t.i8(), c1: t.i8(), c2: t.i8(), c3: t.i8(),
+    ptsA: t.u32(), ptsB: t.u32(), sweep: t.i8(), auto: t.u8(), // auto: bit per seat that missed its turn
+  }
+);
+const teamTimer = table(
+  { name: 'team_timer' },
+  {
+    scheduledId: t.u64().primaryKey().autoInc(),
+    scheduledAt: t.scheduleAt(),
+    gameId: t.u64().index('btree'),
+    kind: t.string(),               // 'phase' | 'botReady' | 'botPick' | 'dc' | 'cleanup'
+    seat: t.u8(),
+    seq: t.u32(),
+  }
+);
+// Which team match a player is in (or on the end screen of). Kept apart from `player` so 1v1 is untouched.
+const teamMember = table({ name: 'team_member' }, { identity: t.identity().primaryKey(), gameId: t.u64().index('btree') });
+const teamRoom = table({ name: 'team_room' }, { code: t.string().primaryKey(), host: t.identity().unique(), at: t.timestamp() });
+const teamRoomSeat = table(
+  { name: 'team_room_seat' },
+  { identity: t.identity().primaryKey(), code: t.string().index('btree'), seat: t.u8() }
+);
+const teamInvite = table(
+  { name: 'team_invite' },
+  { id: t.u64().primaryKey().autoInc(), from: t.identity().index('btree'), to: t.identity().index('btree'), code: t.string(), at: t.timestamp() }
+);
+// Team talk: fixed signals only your teammate sees.
+const teamTalk = table(
+  { name: 'team_talk' },
+  { id: t.u64().primaryKey().autoInc(), gameId: t.u64().index('btree'), seat: t.u8(), body: t.string(), at: t.timestamp() }
+);
+
 const spacetimedb = schema({
   player, game, handCard, roundLog, gameTimer, queueEntry, queueTimer, room, pairStat, ladder, matchResult, rngState, sweepTimer, transfer, chatMsg,
   stats, history, achievement, season, dailyStat, look, friend, invite, report, watcher,
   wallet, owned, weekly, bug, dayCount, notice,
   hourCount, activity, dealOverride, event, adminLog, staff, adminFocus, profileFocus, flagCase, staffNote, warning,
   boardRank, boardTop, boardSize, rankTimer, onlineNow, quitRate, adminCache, rateLimit,
+  teamGame, teamSeat, teamHand, teamLog, teamTimer, teamMember, teamRoom, teamRoomSeat, teamInvite, teamTalk,
 });
 export default spacetimedb;
 
@@ -966,6 +1052,7 @@ function startGame(ctx: Ctx, a: PlayerRow, b: PlayerRow | undefined, mode: strin
   for (const p of b ? [a, b] : [a]) {
     ctx.db.player.identity.update({ ...p, gameId: g.id, waiting: '', roomCode: '' });
     ctx.db.watcher.identity.delete(p.identity); // playing now, not watching
+    if (!liveTeamGame(ctx, p.identity)) ctx.db.teamMember.identity.delete(p.identity); // off any 2v2 end screen
   }
   setPhase(ctx, g, 'intro', TIMES.intro);
   // a player who is already gone when the game starts gets the same grace period as any disconnect
@@ -1186,17 +1273,18 @@ function closeOwnRoom(ctx: Ctx, p: PlayerRow) {
   for (const i of Array.from(ctx.db.invite.from.filter(p.identity))) ctx.db.invite.id.delete(i.id);
 }
 /** Clears whatever the player was waiting for. Returns the updated row (already saved). */
-function stopWaiting(ctx: Ctx, p: PlayerRow): PlayerRow {
+function stopWaiting(ctx: Ctx, p: PlayerRow, keepTeamRoom = false): PlayerRow {
   ctx.db.watcher.identity.delete(p.identity);
   dequeue(ctx, p.identity);
   closeOwnRoom(ctx, p);
+  if (!keepTeamRoom) leaveTeamRoomOf(ctx, p.identity); // a 2v2 team room survives a dropped connection
   if (p.waiting === '' && p.roomCode === '') return p;
   const next = { ...p, waiting: '', roomCode: '' };
   ctx.db.player.identity.update(next);
   return next;
 }
 function assertFree(ctx: Ctx, p: PlayerRow) {
-  if (liveGame(ctx, p)) throw new SenderError('You are already in a game');
+  if (liveGame(ctx, p) || liveTeamGame(ctx, p.identity)) throw new SenderError('You are already in a game');
 }
 
 /** Pairs this player with the closest-rated waiting player. The allowed gap widens the longer either has waited. */
@@ -1717,6 +1805,11 @@ export const deleteAccount = spacetimedb.reducer({ confirm: t.string() }, (ctx, 
     const seat = seatOf(g, p.identity);
     if (seat !== -1) { finish(ctx, g, 'forfeit', 1 - seat); ctx.db.game.id.update(g); }
   }
+  const tg = liveTeamGame(ctx, p.identity);
+  const ts = tg ? seatRowOf(ctx, tg, p.identity) : undefined;
+  if (tg && ts) { teamDropOut(ctx, tg, ts, 'forfeit'); ctx.db.teamGame.id.update(tg); }
+  ctx.db.teamMember.identity.delete(p.identity);
+  for (const i of Array.from(ctx.db.teamInvite.to.filter(p.identity))) ctx.db.teamInvite.id.delete(i.id);
   p = stopWaiting(ctx, me(ctx));
   ctx.db.transfer.guest.delete(p.identity);
   ctx.db.ladder.identity.delete(p.identity);
@@ -2011,6 +2104,7 @@ export const onConnect = spacetimedb.clientConnected(ctx => {
   markActive(ctx, ctx.sender);
   backfillRankAwards(ctx, p);
   bumpHour(ctx, 0);
+  teamReconnect(ctx, p.identity);
   const g = liveGame(ctx, p);
   if (!g) return;
   const seat = seatOf(g, ctx.sender);
@@ -2027,7 +2121,8 @@ export const onDisconnect = spacetimedb.clientDisconnected(ctx => {
   ctx.db.player.identity.update(p);
   if (p.conns > 0) return; // still open in another tab
   ctx.db.watcher.identity.delete(p.identity);
-  p = stopWaiting(ctx, p);
+  p = stopWaiting(ctx, p, true);
+  teamDisconnect(ctx, p.identity);
   const g = liveGame(ctx, p);
   if (!g) return;
   const seat = seatOf(g, ctx.sender);
@@ -2078,6 +2173,7 @@ export const sweep = spacetimedb.reducer({ onSchedule: sweepTimer }, { arg: swee
   for (const s of Array.from(ctx.db.pairStat.iter())) {
     if (s.windowStart.microsSinceUnixEpoch < dayAgo) ctx.db.pairStat.key.delete(s.key);
   }
+  sweepTeamRooms(ctx);
 });
 
 // ---------- views: the only things a client can read ----------
@@ -3272,4 +3368,753 @@ export const adminFind = spacetimedb.reducer({ q: t.string() }, (ctx, { q }) => 
   for (const p of ctx.db.player.iter()) { if (p.nameKey.includes(term)) hits.push(p); if (hits.length >= 100) break; }
   const ids = new Set(hits.map(p => hexOf(p.identity)));
   putCache(ctx, key, encodeRows(adminPlayersBuild(ctx, ids)));
+});
+
+// ======================================================================================================
+// ---------- 2v2 team mode ("Crossfire") ----------
+// Four players in two teams. Each card is compared with both opponents' cards: 4 match-ups a round, a point
+// each. Winning all 4 is a sweep (+2). The last round counts double. Teammates see each other's locked card and
+// cards left; the other team sees neither. Bots fill empty seats and take over from anyone who leaves.
+// Unranked: no rating. Rewards like Unranked, half when one team is all bots.
+// ======================================================================================================
+const TEAM_ROUNDS = ROUNDS;
+const TEAM_PICK_MS = 12000;      // a little longer than 1v1, to read your teammate's card and signals
+const TEAM_MULT: Record<string, number> = { team: 1, teambots: 0.5 };
+const ROUND_MAX = 6;             // 4 match-ups + the sweep bonus
+const TEAM_SIGNALS = ['Go rock', 'Go paper', 'Go scissors', 'Save your 4s', 'Cover me', 'Nice!', 'Sorry', 'gg'];
+const TALK_GAP_MS = 1500;
+const TALK_KEEP = 30;
+
+type TeamGameRow = NonNullable<ReturnType<Ctx['db']['teamGame']['id']['find']>>;
+type TeamSeatRow = NonNullable<ReturnType<Ctx['db']['teamSeat']['id']['find']>>;
+type SeatSpec = { who: Identity; name: string; bot: boolean };
+
+const teamOf = (seat: number) => (seat < 2 ? 0 : 1);
+const mateOf = (seat: number) => seat ^ 1;
+const oppsOf = (seat: number) => (seat < 2 ? [2, 3] : [0, 1]);
+const cardAt = (l: { c0: number; c1: number; c2: number; c3: number }, seat: number) => [l.c0, l.c1, l.c2, l.c3][seat]!;
+const roundMax = (n: number) => ROUND_MAX * (n >= TEAM_ROUNDS ? 2 : 1);
+
+function seatsOf(ctx: any, gameId: bigint): TeamSeatRow[] {
+  return (Array.from(ctx.db.teamSeat.gameId.filter(gameId)) as TeamSeatRow[]).sort((a, b) => a.seat - b.seat);
+}
+function teamCards(ctx: any, gameId: bigint, seat: number) {
+  return (Array.from(ctx.db.teamHand.gameId.filter(gameId)) as any[]).filter(c => c.seat === seat).sort((a, b) => a.pos - b.pos);
+}
+function teamLogs(ctx: any, gameId: bigint) {
+  return (Array.from(ctx.db.teamLog.gameId.filter(gameId)) as any[]).sort((a, b) => a.n - b.n);
+}
+/** The team match this player is in, finished or not. */
+function teamGameOf(ctx: any, who: Identity): TeamGameRow | undefined {
+  const m = ctx.db.teamMember.identity.find(who);
+  return m ? ctx.db.teamGame.id.find(m.gameId) : undefined;
+}
+function liveTeamGame(ctx: any, who: Identity): TeamGameRow | undefined {
+  const g = teamGameOf(ctx, who);
+  return g && !g.over ? g : undefined;
+}
+function seatRowOf(ctx: any, g: TeamGameRow, who: Identity): TeamSeatRow | undefined {
+  return seatsOf(ctx, g.id).find(s => !s.bot && s.who.isEqual(who));
+}
+
+/** Points for one round. Cards are per seat (MISSED if a seat had nothing to play). */
+function scoreRound(c: number[], round: number) {
+  let wa = 0, wb = 0;
+  for (const i of [0, 1]) for (const j of [2, 3]) {
+    const x = c[i]!, y = c[j]!;
+    if (x >= 0 && (y < 0 || beats(x, y))) wa++;
+    else if (y >= 0 && (x < 0 || beats(y, x))) wb++;
+  }
+  const sweep = wa === 4 ? 0 : wb === 4 ? 1 : -1;
+  const mult = round >= TEAM_ROUNDS ? 2 : 1;
+  return { a: (wa + (sweep === 0 ? 2 : 0)) * mult, b: (wb + (sweep === 1 ? 2 : 0)) * mult, sweep };
+}
+
+// ---------- team timers ----------
+function clearTeamTimers(ctx: Ctx, gameId: bigint, kinds?: string[], seat?: number) {
+  for (const tm of Array.from(ctx.db.teamTimer.gameId.filter(gameId))) {
+    if ((!kinds || kinds.includes(tm.kind)) && (seat === undefined || tm.seat === seat)) ctx.db.teamTimer.scheduledId.delete(tm.scheduledId);
+  }
+}
+function addTeamTimer(ctx: Ctx, g: TeamGameRow, kind: string, ms: number, seat = 0) {
+  ctx.db.teamTimer.insert({
+    scheduledId: 0n, scheduledAt: ScheduleAt.time(addMs(ctx.timestamp, ms).microsSinceUnixEpoch),
+    gameId: g.id, kind, seat, seq: g.seq,
+  });
+}
+function teamPhase(ctx: Ctx, g: TeamGameRow, phase: string, ms: number) {
+  g.phase = phase;
+  g.seq += 1;
+  g.phaseMs = ms;
+  g.deadline = addMs(ctx.timestamp, ms);
+  clearTeamTimers(ctx, g.id, ['phase', 'botReady', 'botPick']);
+  addTeamTimer(ctx, g, 'phase', ms);
+}
+const saveSeat = (ctx: Ctx, s: TeamSeatRow) => ctx.db.teamSeat.id.update(s);
+
+// ---------- team match flow ----------
+function botNames(rng: (n: number) => number, n: number) {
+  const pool = BOT_NAMES.slice();
+  return Array.from({ length: n }, () => pool.splice(rng(pool.length), 1)[0]! + '_bot');
+}
+/** Starts a team match. specs are seats 0–3 (0 and 1 are team A). */
+function startTeamGame(ctx: Ctx, specs: SeatSpec[]): TeamGameRow {
+  const mode = [0, 1].every(team => specs.some((s, i) => teamOf(i) === team && !s.bot)) ? 'team' : 'teambots';
+  const g = ctx.db.teamGame.insert({
+    id: 0n, mode, phase: 'prep', seq: 0, deadline: ctx.timestamp, phaseMs: 0, round: 1,
+    scoreA: 0, scoreB: 0, lastA: 0, lastB: 0, lastSweep: -1, over: false, winner: -1, reason: '', createdAt: ctx.timestamp,
+  });
+  const rng = secretRng(ctx);
+  const offline: number[] = [];
+  specs.forEach((sp, seat) => {
+    const p = sp.bot ? undefined : ctx.db.player.identity.find(sp.who);
+    const conn = sp.bot || (p?.conns ?? 0) > 0;
+    if (!conn) offline.push(seat);
+    ctx.db.teamSeat.insert({
+      id: 0n, gameId: g.id, seat, who: sp.who, bot: sp.bot, left: false, name: sp.name, ready: false, sel: 0n, locked: false,
+      last: NONE, auto: false, conn, dc: conn ? EPOCH : addMs(ctx.timestamp, DC_GRACE_MS), rematch: false, xp: 0, coins: 0,
+    });
+    // 3 of two kinds and 4 of a third, shuffled
+    const four = rng(3);
+    const hand: number[] = [];
+    for (let k = 0; k < 3; k++) for (let i = 0; i < (k === four ? 4 : 3); i++) hand.push(k);
+    for (let i = hand.length - 1; i > 0; i--) { const j = rng(i + 1); [hand[i], hand[j]] = [hand[j]!, hand[i]!]; }
+    hand.forEach((kind, pos) => ctx.db.teamHand.insert({ id: 0n, gameId: g.id, seat, kind, pos }));
+    if (!sp.bot) {
+      const row = { identity: sp.who, gameId: g.id };
+      if (ctx.db.teamMember.identity.find(sp.who)) ctx.db.teamMember.identity.update(row); else ctx.db.teamMember.insert(row);
+      ctx.db.watcher.identity.delete(sp.who);
+      if (p && p.gameId !== 0n && !liveGame(ctx, p)) ctx.db.player.identity.update({ ...p, gameId: 0n }); // off any 1v1 end screen
+    }
+  });
+  teamPhase(ctx, g, 'intro', TIMES.intro);
+  for (const seat of offline) addTeamTimer(ctx, g, 'dc', DC_GRACE_MS, seat);
+  ctx.db.teamGame.id.update(g);
+  return g;
+}
+
+function teamMarkReady(ctx: Ctx, g: TeamGameRow, s: TeamSeatRow) {
+  if (g.phase !== 'prep' || s.ready) return;
+  s.ready = true;
+  saveSeat(ctx, s);
+  if (seatsOf(ctx, g.id).every(x => x.ready)) {
+    clearTeamTimers(ctx, g.id, ['phase', 'botReady']);
+    g.seq += 1;
+    g.phaseMs = TIMES.readyGo;
+    g.deadline = addMs(ctx.timestamp, TIMES.readyGo);
+    addTeamTimer(ctx, g, 'phase', TIMES.readyGo);
+  }
+}
+
+function startTeamRound(ctx: Ctx, g: TeamGameRow) {
+  for (const s of seatsOf(ctx, g.id)) saveSeat(ctx, { ...s, sel: 0n, locked: false, last: NONE, auto: false });
+  g.lastA = 0; g.lastB = 0; g.lastSweep = -1;
+  teamPhase(ctx, g, 'banner', TIMES.banner);
+}
+function botPickTimer(ctx: Ctx, g: TeamGameRow, seat: number) {
+  addTeamTimer(ctx, g, 'botPick', 1200 + ctx.random.integerInRange(0, 4500), seat);
+}
+
+/** Plays every seat's locked card (a random one for a seat that missed its turn) and scores the round. */
+function revealTeam(ctx: Ctx, g: TeamGameRow) {
+  const cards = seatsOf(ctx, g.id).map(s => {
+    const c = s.locked && s.sel !== 0n ? ctx.db.teamHand.id.find(s.sel) : undefined;
+    let kind: number = MISSED, auto = false;
+    if (c && c.gameId === g.id && c.seat === s.seat) { ctx.db.teamHand.id.delete(c.id); kind = c.kind; }
+    else {
+      const hand = teamCards(ctx, g.id, s.seat);
+      if (hand.length) {
+        const r = hand[ctx.random.integerInRange(0, hand.length - 1)]!;
+        ctx.db.teamHand.id.delete(r.id);
+        kind = r.kind; auto = true;
+      }
+    }
+    saveSeat(ctx, { ...s, last: kind, auto, sel: 0n, locked: false });
+    return kind;
+  });
+  const r = scoreRound(cards, g.round);
+  g.lastA = r.a; g.lastB = r.b; g.lastSweep = r.sweep;
+  teamPhase(ctx, g, 'reveal', TIMES.reveal);
+}
+
+function advanceTeam(ctx: Ctx, g: TeamGameRow) {
+  switch (g.phase) {
+    case 'intro':
+      teamPhase(ctx, g, 'prep', TIMES.prep);
+      for (const s of seatsOf(ctx, g.id)) if (s.bot) addTeamTimer(ctx, g, 'botReady', 2000 + ctx.random.integerInRange(0, 4999), s.seat);
+      break;
+    case 'prep':
+      startTeamRound(ctx, g);
+      break;
+    case 'banner':
+      teamPhase(ctx, g, 'pick', TEAM_PICK_MS);
+      for (const s of seatsOf(ctx, g.id)) if (s.bot) botPickTimer(ctx, g, s.seat);
+      break;
+    case 'pick':
+      revealTeam(ctx, g);
+      break;
+    case 'reveal': {
+      g.scoreA += g.lastA; g.scoreB += g.lastB;
+      const seats = seatsOf(ctx, g.id);
+      ctx.db.teamLog.insert({
+        id: 0n, gameId: g.id, n: g.round, c0: seats[0]!.last, c1: seats[1]!.last, c2: seats[2]!.last, c3: seats[3]!.last,
+        ptsA: g.lastA, ptsB: g.lastB, sweep: g.lastSweep, auto: seats.reduce((m, s) => m | (s.auto ? 1 << s.seat : 0), 0),
+      });
+      teamPhase(ctx, g, 'result', TIMES.result);
+      break;
+    }
+    case 'result': {
+      const out = g.round >= TEAM_ROUNDS || [0, 1, 2, 3].some(seat => teamCards(ctx, g.id, seat).length === 0);
+      if (out) finishTeam(ctx, g, 'points');
+      else { g.round += 1; startTeamRound(ctx, g); }
+      break;
+    }
+  }
+}
+
+/** Saves a team match to a player's history, record, XP and coins. Leavers get the loss and nothing else. */
+function teamRecord(ctx: Ctx, g: TeamGameRow, s: TeamSeatRow, seats: TeamSeatRow[], res: 'win' | 'loss' | 'draw', reason: string) {
+  const p = ctx.db.player.identity.find(s.who);
+  if (!p) return;
+  const myTeam = teamOf(s.seat);
+  const you = myTeam === 0 ? g.scoreA : g.scoreB, them = myTeam === 0 ? g.scoreB : g.scoreA;
+  const logs = teamLogs(ctx, g.id);
+  const opp = oppsOf(s.seat).map(i => seats[i]!);
+  ctx.db.history.insert({
+    id: 0n, identity: p.identity, at: ctx.timestamp, mode: g.mode, opp: opp.map(o => o.name).join(' & '),
+    oppBot: opp.every(o => o.bot && !o.left), result: res, reason, you, them, ratingChange: 0,
+    cards: logs.map(l => { const k = cardAt(l, s.seat); return k >= 0 ? 'rps'[k] : '-'; }).join(''),
+    outcomes: logs.map(l => { const u = myTeam === 0 ? l.ptsA : l.ptsB, v = myTeam === 0 ? l.ptsB : l.ptsA; return u > v ? 'w' : u < v ? 'l' : 'd'; }).join(''),
+  });
+  const old = Array.from(ctx.db.history.identity.filter(p.identity)).sort((a, b) => (a.id < b.id ? -1 : 1));
+  for (const h of old.slice(0, Math.max(0, old.length - HISTORY_KEEP))) ctx.db.history.id.delete(h.id);
+  ctx.db.player.identity.update({
+    ...p, wins: p.wins + (res === 'win' ? 1 : 0), losses: p.losses + (res === 'loss' ? 1 : 0), draws: p.draws + (res === 'draw' ? 1 : 0),
+  });
+  saveQuitRate(ctx, p.identity);
+  if (reason !== 'points') return;
+
+  const mult = TEAM_MULT[g.mode] ?? 1;
+  const ev = activeEvent(ctx, nowMicros(ctx));
+  const won = res === 'win';
+  const st = statsOf(ctx, p.identity);
+  const gained = Math.round((won ? XP.win : res === 'draw' ? XP.draw : XP.loss) * mult * (ev ? ev.xpPct / 100 : 1));
+  saveStats(ctx, { ...st, xp: st.xp + gained });
+  const today = dayOf(ctx.timestamp);
+  const w = walletOf(ctx, p.identity);
+  let coins = Math.round((won ? COINS.win : res === 'draw' ? COINS.draw : COINS.loss) * mult);
+  let firstWinDay = w.firstWinDay;
+  if (won && w.firstWinDay !== today) { coins += COINS.firstWin; firstWinDay = today; }
+  if (ev) coins = Math.round(coins * ev.coinPct / 100);
+  coins += levelCoins(levelOf(st.xp).level, levelOf(st.xp + gained).level);
+  saveWallet(ctx, { ...w, coins: w.coins + coins, earned: w.earned + coins, firstWinDay });
+  bump(ctx, { coinsEarned: coins });
+  if (won) coins += award(ctx, p.identity, 'first_win');
+  saveSeat(ctx, { ...s, xp: gained, coins });
+}
+
+/** Ends a team match and pays everyone still in it. Mutates g; the caller writes it back. */
+function finishTeam(ctx: Ctx, g: TeamGameRow, reason: string) {
+  if (g.over) return;
+  g.over = true; g.phase = 'over'; g.reason = reason;
+  g.winner = g.scoreA > g.scoreB ? 0 : g.scoreB > g.scoreA ? 1 : -1;
+  g.seq += 1; g.deadline = ctx.timestamp; g.phaseMs = 0;
+  clearTeamTimers(ctx, g.id);
+  for (const c of Array.from(ctx.db.teamHand.gameId.filter(g.id))) ctx.db.teamHand.id.delete(c.id);
+  const seats = seatsOf(ctx, g.id);
+  for (const s of seats) {
+    if (s.bot) continue;
+    const res = g.winner === -1 ? 'draw' : g.winner === teamOf(s.seat) ? 'win' : 'loss';
+    teamRecord(ctx, g, s, seats, res, reason);
+  }
+  const names = (team: number) => seats.filter(s => teamOf(s.seat) === team).map(s => s.name).join(' & ');
+  ctx.db.matchResult.insert({
+    id: 0n, at: ctx.timestamp, mode: g.mode, rated: false, name0: names(0), name1: names(1),
+    winner: g.winner, reason, score0: g.scoreA, score1: g.scoreB, rounds: teamLogs(ctx, g.id).length, ratingDelta: 0,
+  });
+  bump(ctx, { matches: 1 });
+  bumpHour(ctx, 1);
+  addTeamTimer(ctx, g, 'cleanup', CLEANUP_MS);
+}
+
+/** A player leaves mid-match (or stays gone too long): they take the loss, a bot plays on for their team. */
+function teamDropOut(ctx: Ctx, g: TeamGameRow, s: TeamSeatRow, reason: 'forfeit' | 'disconnect') {
+  teamRecord(ctx, g, s, seatsOf(ctx, g.id), 'loss', reason);
+  ctx.db.teamMember.identity.delete(s.who);
+  const bot: TeamSeatRow = { ...ctx.db.teamSeat.id.find(s.id)!, bot: true, left: true, conn: true, dc: EPOCH };
+  saveSeat(ctx, bot);
+  clearTeamTimers(ctx, g.id, ['dc'], s.seat);
+  if (seatsOf(ctx, g.id).every(x => x.bot)) { finishTeam(ctx, g, 'forfeit'); return; } // nobody left to play for
+  if (g.phase === 'prep' && !bot.ready) addTeamTimer(ctx, g, 'botReady', 1000, bot.seat);
+  if (g.phase === 'pick' && !bot.locked) botPickTimer(ctx, g, bot.seat);
+}
+
+/** The bot's card: what the opponents can still hold (the same ranges players see), covering its teammate. */
+function teamBotPick(ctx: Ctx, g: TeamGameRow, s: TeamSeatRow): bigint {
+  const mine = teamCards(ctx, g.id, s.seat);
+  if (!mine.length) return 0n;
+  const logs = teamLogs(ctx, g.id);
+  const left = Math.max(1, TEAM_ROUNDS - logs.length);
+  const weights = oppsOf(s.seat).map(o => {
+    const played = [0, 0, 0];
+    for (const l of logs) { const k = cardAt(l, o); if (k >= 0) played[k]! += 1; }
+    const w = [0, 0, 0];
+    for (let four = 0; four < 3; four++) {
+      if (![0, 1, 2].every(x => played[x]! <= (x === four ? 4 : 3))) continue;
+      for (let k = 0; k < 3; k++) w[k]! += Math.max(0, (k === four ? 4 : 3) - played[k]!) / left;
+    }
+    const total = w[0]! + w[1]! + w[2]! || 1;
+    return w.map(x => x / total);
+  });
+  const mate = seatsOf(ctx, g.id)[mateOf(s.seat)]!;
+  const mateCard = mate.locked && mate.sel !== 0n ? ctx.db.teamHand.id.find(mate.sel) : undefined;
+  const killer = mateCard ? (mateCard.kind + 1) % 3 : -1; // the kind that beats the teammate's card
+  let best = 0n, bestValue = -99;
+  for (const c of mine) {
+    let v = 0;
+    for (const w of weights) for (let y = 0; y < 3; y++) v += beats(c.kind, y) ? w[y]! : beats(y, c.kind) ? -w[y]! : 0;
+    if (killer >= 0 && beats(c.kind, killer)) v += 0.15;
+    v += (ctx.random() - 0.5) * 0.4;
+    if (v > bestValue) { bestValue = v; best = c.id; }
+  }
+  return best;
+}
+
+export const teamTick = spacetimedb.reducer({ onSchedule: teamTimer }, { arg: teamTimer.rowType }, (ctx, { arg }) => {
+  const g = ctx.db.teamGame.id.find(arg.gameId);
+  if (!g) return;
+  if (arg.kind === 'cleanup') {
+    for (const l of Array.from(ctx.db.teamLog.gameId.filter(g.id))) ctx.db.teamLog.id.delete(l.id);
+    for (const m of Array.from(ctx.db.teamTalk.gameId.filter(g.id))) ctx.db.teamTalk.id.delete(m.id);
+    for (const s of Array.from(ctx.db.teamSeat.gameId.filter(g.id))) ctx.db.teamSeat.id.delete(s.id);
+    for (const m of Array.from(ctx.db.teamMember.gameId.filter(g.id))) ctx.db.teamMember.identity.delete(m.identity);
+    for (const c of Array.from(ctx.db.teamHand.gameId.filter(g.id))) ctx.db.teamHand.id.delete(c.id);
+    clearTeamTimers(ctx, g.id);
+    ctx.db.teamGame.id.delete(g.id);
+    return;
+  }
+  if (g.over) return;
+  const s = seatsOf(ctx, g.id)[arg.seat];
+  if (arg.kind === 'dc') {
+    if (s && !s.bot && !s.conn) teamDropOut(ctx, g, s, 'disconnect');
+  } else {
+    if (arg.seq !== g.seq) return;
+    if (arg.kind === 'phase') advanceTeam(ctx, g);
+    else if (arg.kind === 'botReady' && s?.bot) teamMarkReady(ctx, g, s);
+    else if (arg.kind === 'botPick' && s?.bot && g.phase === 'pick' && !s.locked) {
+      const sel = teamBotPick(ctx, g, s);
+      saveSeat(ctx, { ...s, sel, locked: sel !== 0n });
+      if (seatsOf(ctx, g.id).every(x => x.locked)) revealTeam(ctx, g);
+    }
+  }
+  ctx.db.teamGame.id.update(g);
+});
+
+// ---------- team rooms ----------
+function assertTeamFree(ctx: Ctx, p: PlayerRow) {
+  if (liveGame(ctx, p) || liveTeamGame(ctx, p.identity)) throw new SenderError('You are already in a game');
+}
+/** 2v2 unlocks like the other online modes. Playing with people also needs an account (when accounts are on). */
+function assertTeamGate(ctx: Ctx, p: PlayerRow, online: boolean) {
+  assertTeamFree(ctx, p);
+  assertNotBanned(ctx, p);
+  if (online) assertOpen(ctx);
+  if (online && config.requireAccount && p.isGuest) throw new SenderError('Create an account to play online');
+  if (!p.tutorialDone || !p.practiceDone) throw new SenderError('Finish the tutorial and a practice match first');
+}
+function closeTeamRoom(ctx: Ctx, code: string) {
+  for (const s of Array.from(ctx.db.teamRoomSeat.code.filter(code))) ctx.db.teamRoomSeat.identity.delete(s.identity);
+  for (const i of Array.from(ctx.db.teamInvite.iter())) if (i.code === code) ctx.db.teamInvite.id.delete(i.id);
+  ctx.db.teamRoom.code.delete(code);
+}
+/** Takes a player out of their team room. A leaving host hands the room on, or closes it if nobody is left. */
+function leaveTeamRoomOf(ctx: Ctx, who: Identity) {
+  const rs = ctx.db.teamRoomSeat.identity.find(who);
+  if (!rs) return;
+  ctx.db.teamRoomSeat.identity.delete(who);
+  for (const i of Array.from(ctx.db.teamInvite.from.filter(who))) ctx.db.teamInvite.id.delete(i.id);
+  const r = ctx.db.teamRoom.code.find(rs.code);
+  if (!r || !r.host.isEqual(who)) return;
+  const rest = Array.from(ctx.db.teamRoomSeat.code.filter(rs.code)).sort((a, b) => a.seat - b.seat);
+  if (!rest.length) { closeTeamRoom(ctx, rs.code); return; }
+  ctx.db.teamRoom.code.update({ ...r, host: rest[0]!.identity });
+}
+function openTeamRoom(ctx: Ctx, p: PlayerRow): string {
+  const rng = secretRng(ctx);
+  const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  do {
+    code = Array.from({ length: 5 }, () => ALPHABET[rng(ALPHABET.length)]).join('');
+  } while (ctx.db.room.code.find(code) || ctx.db.teamRoom.code.find(code));
+  ctx.db.teamRoom.insert({ code, host: p.identity, at: ctx.timestamp });
+  ctx.db.teamRoomSeat.insert({ identity: p.identity, code, seat: 0 });
+  return code;
+}
+
+/** Opens a 2v2 team room: share the code, or invite friends. */
+export const createTeamRoom = spacetimedb.reducer(ctx => {
+  const p = me(ctx);
+  assertTeamGate(ctx, p, true);
+  limit(ctx, p.identity, 'room');
+  openTeamRoom(ctx, stopWaiting(ctx, p));
+});
+
+/** Joins a team room by its code, taking the first empty seat (the host's team fills first). */
+export const joinTeamRoom = spacetimedb.reducer({ code: t.string() }, (ctx, { code }) => {
+  let p = me(ctx);
+  const c = code.trim().toUpperCase().slice(0, 5);
+  const already = ctx.db.teamRoomSeat.identity.find(p.identity);
+  if (already && already.code === c) return;
+  assertTeamGate(ctx, p, true);
+  const r = ctx.db.teamRoom.code.find(c);
+  if (!r) throw new SenderError(ctx.db.room.code.find(c) ? 'That is a 1v1 room code. Join it from Play a friend.' : 'Room not found');
+  const taken = new Set(Array.from(ctx.db.teamRoomSeat.code.filter(c), s => s.seat));
+  const seat = [0, 1, 2, 3].find(x => !taken.has(x));
+  if (seat === undefined) throw new SenderError('That room is full');
+  p = stopWaiting(ctx, p);
+  ctx.db.teamRoomSeat.insert({ identity: p.identity, code: c, seat });
+  for (const i of Array.from(ctx.db.teamInvite.to.filter(p.identity))) if (i.code === c) ctx.db.teamInvite.id.delete(i.id);
+});
+
+/** Moves to an empty seat in your team room (to swap teams). */
+export const moveTeamSeat = spacetimedb.reducer({ seat: t.u8() }, (ctx, { seat }) => {
+  const rs = ctx.db.teamRoomSeat.identity.find(ctx.sender);
+  if (!rs) throw new SenderError('You are not in a team room');
+  if (seat > 3) throw new SenderError('No such seat');
+  for (const s of ctx.db.teamRoomSeat.code.filter(rs.code)) if (s.seat === seat) throw new SenderError('That seat is taken');
+  ctx.db.teamRoomSeat.identity.update({ ...rs, seat });
+});
+
+export const leaveTeamRoom = spacetimedb.reducer(ctx => {
+  leaveTeamRoomOf(ctx, ctx.sender);
+});
+
+/** The host starts the match. Empty seats, and anyone who has gone offline, become bots. */
+export const startTeamMatch = spacetimedb.reducer(ctx => {
+  const p = me(ctx);
+  const rs = ctx.db.teamRoomSeat.identity.find(p.identity);
+  const r = rs ? ctx.db.teamRoom.code.find(rs.code) : undefined;
+  if (!rs || !r) throw new SenderError('You are not in a team room');
+  if (!r.host.isEqual(p.identity)) throw new SenderError('Only the host can start');
+  assertOpen(ctx);
+  const rng = secretRng(ctx);
+  const names = botNames(rng, 4);
+  const specs: SeatSpec[] = [0, 1, 2, 3].map(i => ({ who: p.identity, name: names[i]!, bot: true }));
+  for (const s of Array.from(ctx.db.teamRoomSeat.code.filter(r.code))) {
+    const pl = ctx.db.player.identity.find(s.identity);
+    if (!pl || pl.conns === 0 || liveGame(ctx, pl) || liveTeamGame(ctx, pl.identity)) continue;
+    specs[s.seat] = { who: pl.identity, name: pl.name, bot: false };
+  }
+  closeTeamRoom(ctx, r.code);
+  for (const sp of specs) if (!sp.bot) { const pl = ctx.db.player.identity.find(sp.who); if (pl) stopWaiting(ctx, pl); }
+  startTeamGame(ctx, specs);
+});
+
+/** 2v2 against bots: you and a bot teammate against two bots. Half rewards. */
+export const startTeamBots = spacetimedb.reducer(ctx => {
+  let p = me(ctx);
+  assertTeamGate(ctx, p, false);
+  p = stopWaiting(ctx, p);
+  const names = botNames(secretRng(ctx), 3);
+  startTeamGame(ctx, [
+    { who: p.identity, name: p.name, bot: false },
+    { who: p.identity, name: names[0]!, bot: true },
+    { who: p.identity, name: names[1]!, bot: true },
+    { who: p.identity, name: names[2]!, bot: true },
+  ]);
+});
+
+/** Invites a friend into your team room (opening one if you aren't in one yet). */
+export const inviteToTeam = spacetimedb.reducer({ other: t.identity() }, (ctx, { other }) => {
+  let p = me(ctx);
+  limit(ctx, p.identity, 'invite');
+  const f = relation(ctx, p.identity, other);
+  if (!f || f.state !== 'friends') throw new SenderError('You can only invite friends');
+  const o = ctx.db.player.identity.find(other);
+  if (!o || o.conns === 0) throw new SenderError('Your friend is offline');
+  let rs = ctx.db.teamRoomSeat.identity.find(p.identity);
+  if (!rs) {
+    assertTeamGate(ctx, p, true);
+    limit(ctx, p.identity, 'room');
+    openTeamRoom(ctx, stopWaiting(ctx, p));
+    rs = ctx.db.teamRoomSeat.identity.find(p.identity)!;
+  }
+  for (const i of Array.from(ctx.db.teamInvite.from.filter(p.identity))) if (i.to.isEqual(other)) ctx.db.teamInvite.id.delete(i.id);
+  ctx.db.teamInvite.insert({ id: 0n, from: p.identity, to: other, code: rs.code, at: ctx.timestamp });
+});
+
+export const dismissTeamInvite = spacetimedb.reducer({ id: t.u64() }, (ctx, { id }) => {
+  const i = ctx.db.teamInvite.id.find(id);
+  if (i && i.to.isEqual(ctx.sender)) ctx.db.teamInvite.id.delete(id);
+});
+
+// ---------- in a team match ----------
+/** Runs fn on the caller's seat in their live team match, then saves the game. */
+function inTeam(ctx: Ctx, fn: (g: TeamGameRow, s: TeamSeatRow) => void) {
+  const g = liveTeamGame(ctx, ctx.sender);
+  if (!g) return;
+  const s = seatRowOf(ctx, g, ctx.sender);
+  if (!s) return;
+  fn(g, s);
+  ctx.db.teamGame.id.update(g);
+}
+
+export const teamReady = spacetimedb.reducer(ctx => inTeam(ctx, (g, s) => teamMarkReady(ctx, g, s)));
+
+export const teamSelect = spacetimedb.reducer({ cardId: t.u64() }, (ctx, { cardId }) => inTeam(ctx, (g, s) => {
+  if (g.phase !== 'pick' || s.locked) return;
+  const c = ctx.db.teamHand.id.find(cardId);
+  if (!c || c.gameId !== g.id || c.seat !== s.seat) return;
+  saveSeat(ctx, { ...s, sel: cardId });
+}));
+
+/** Locks in the selected card. Once all four are locked in, the round is revealed straight away. */
+export const teamLockIn = spacetimedb.reducer(ctx => inTeam(ctx, (g, s) => {
+  if (g.phase !== 'pick' || s.sel === 0n || s.locked) return;
+  saveSeat(ctx, { ...s, locked: true });
+  if (seatsOf(ctx, g.id).every(x => x.locked)) revealTeam(ctx, g);
+}));
+
+export const teamReorder = spacetimedb.reducer({ ids: t.array(t.u64()) }, (ctx, { ids }) => inTeam(ctx, (g, s) => {
+  const hand = teamCards(ctx, g.id, s.seat);
+  if (ids.length !== hand.length || new Set(ids).size !== ids.length) return;
+  const byId = new Map(hand.map(c => [c.id, c]));
+  if (ids.some(id => !byId.has(id))) return;
+  ids.forEach((id, pos) => { const c = byId.get(id)!; if (c.pos !== pos) ctx.db.teamHand.id.update({ ...c, pos }); });
+}));
+
+/** Leaves a live team match: it counts as a loss and a quit, and a bot plays on for your team. */
+export const leaveTeamMatch = spacetimedb.reducer(ctx => inTeam(ctx, (g, s) => teamDropOut(ctx, g, s, 'forfeit')));
+
+/** Sends one of the fixed team signals. Only your teammate sees it. */
+export const sendTeamTalk = spacetimedb.reducer({ body: t.string() }, (ctx, { body }) => {
+  const p = me(ctx);
+  const g = teamGameOf(ctx, p.identity);
+  const s = g ? seatRowOf(ctx, g, p.identity) : undefined;
+  if (!g || !s) throw new SenderError('You are not in a team match');
+  assertNotBanned(ctx, p);
+  if (!TEAM_SIGNALS.includes(body)) throw new SenderError('Pick one of the signals');
+  const since = ctx.timestamp.microsSinceUnixEpoch - BigInt(TALK_GAP_MS) * 1000n;
+  for (const m of ctx.db.teamTalk.gameId.filter(g.id)) if (m.seat === s.seat && m.at.microsSinceUnixEpoch > since) throw new SenderError('Wait a moment before your next signal');
+  ctx.db.teamTalk.insert({ id: 0n, gameId: g.id, seat: s.seat, body, at: ctx.timestamp });
+  const all = Array.from(ctx.db.teamTalk.gameId.filter(g.id)).sort((a, b) => (a.id < b.id ? -1 : 1));
+  for (const m of all.slice(0, Math.max(0, all.length - TALK_KEEP))) ctx.db.teamTalk.id.delete(m.id);
+});
+
+/** True while this person is still on the finished match's end screen. */
+function onTeamEnd(ctx: any, g: TeamGameRow, s: TeamSeatRow) {
+  if (s.bot) return false;
+  const m = ctx.db.teamMember.identity.find(s.who);
+  const p = ctx.db.player.identity.find(s.who);
+  return !!m && m.gameId === g.id && !!p && p.conns > 0;
+}
+
+/**
+ * Rematch from the end screen, keeping both teams together. Starts once everyone still on the end screen has
+ * asked. Seats of people who have gone become bots.
+ */
+export const teamRematch = spacetimedb.reducer(ctx => {
+  const p = me(ctx);
+  const g = teamGameOf(ctx, p.identity);
+  if (!g || !g.over) throw new SenderError('That match is no longer available');
+  const s = seatRowOf(ctx, g, p.identity);
+  if (!s) return;
+  assertNotBanned(ctx, p);
+  if (liveGame(ctx, p)) throw new SenderError('You are already in a game');
+  saveSeat(ctx, { ...s, rematch: true });
+  const seats = seatsOf(ctx, g.id);
+  const here = seats.filter(x => onTeamEnd(ctx, g, x));
+  if (!here.every(x => x.rematch)) return;
+  const rng = secretRng(ctx);
+  const fresh = botNames(rng, 4);
+  const specs: SeatSpec[] = seats.map((x, i) => (
+    here.some(h => h.id === x.id) ? { who: x.who, name: ctx.db.player.identity.find(x.who)!.name, bot: false }
+      : { who: p.identity, name: x.bot && !x.left ? x.name : fresh[i]!, bot: true }
+  ));
+  for (const sp of specs) if (!sp.bot) { const pl = ctx.db.player.identity.find(sp.who); if (pl) stopWaiting(ctx, pl); }
+  if (specs.filter(x => !x.bot).length > 1) for (const sp of specs) if (!sp.bot) award(ctx, sp.who, 'rematch');
+  startTeamGame(ctx, specs);
+});
+
+/** Leaves a finished team match's end screen. */
+export const leaveTeamGame = spacetimedb.reducer(ctx => {
+  const g = teamGameOf(ctx, ctx.sender);
+  if (!g || !g.over) return;
+  ctx.db.teamMember.identity.delete(ctx.sender);
+});
+
+// ---------- team connections ----------
+function teamReconnect(ctx: Ctx, who: Identity) {
+  const g = liveTeamGame(ctx, who);
+  const s = g ? seatRowOf(ctx, g, who) : undefined;
+  if (!g || !s || s.conn) return;
+  saveSeat(ctx, { ...s, conn: true, dc: EPOCH });
+  clearTeamTimers(ctx, g.id, ['dc'], s.seat);
+}
+function teamDisconnect(ctx: Ctx, who: Identity) {
+  const g = liveTeamGame(ctx, who);
+  const s = g ? seatRowOf(ctx, g, who) : undefined;
+  if (!g || !s) return;
+  saveSeat(ctx, { ...s, conn: false, dc: addMs(ctx.timestamp, DC_GRACE_MS) });
+  clearTeamTimers(ctx, g.id, ['dc'], s.seat);
+  addTeamTimer(ctx, g, 'dc', DC_GRACE_MS, s.seat);
+}
+/** Housekeeping: team rooms nobody in them is online for, and invites to rooms that are gone. */
+function sweepTeamRooms(ctx: Ctx) {
+  for (const r of Array.from(ctx.db.teamRoom.iter())) {
+    const anyone = Array.from(ctx.db.teamRoomSeat.code.filter(r.code)).some(s => (ctx.db.player.identity.find(s.identity)?.conns ?? 0) > 0);
+    if (!anyone) closeTeamRoom(ctx, r.code);
+  }
+  for (const i of Array.from(ctx.db.teamInvite.iter())) if (!ctx.db.teamRoom.code.find(i.code)) ctx.db.teamInvite.id.delete(i.id);
+  for (const m of Array.from(ctx.db.teamMember.iter())) if (!ctx.db.teamGame.id.find(m.gameId)) ctx.db.teamMember.identity.delete(m.identity);
+}
+
+// ---------- team views ----------
+const teamMatchRow = t.row('TeamMatchView', {
+  gameId: t.u64(), mode: t.string(), phase: t.string(), seq: t.u32(), deadline: t.timestamp(), phaseMs: t.u32(),
+  round: t.u32(), totalRounds: t.u32(), pickMs: t.u32(), mySeat: t.u8(),
+  usScore: t.u32(), themScore: t.u32(),
+  usLast: t.u32(), themLast: t.u32(),   // points this round, while it is on show
+  sweep: t.string(),                    // '' | 'us' | 'them': who won all 4 match-ups this round
+  matchPoint: t.string(),               // '' | 'us' | 'them' | 'both': this round can decide the match
+  double: t.bool(),                     // this round counts ×2
+  over: t.bool(), endResult: t.string(), endReason: t.string(), xpGain: t.u32(), coinGain: t.u32(), youRematch: t.bool(),
+});
+const teamSeatViewRow = t.row('TeamSeatView', {
+  seat: t.u8(), rel: t.string(),        // 'me' | 'mate' | 'oppL' | 'oppR'
+  name: t.string(), bot: t.bool(), left: t.bool(), ready: t.bool(), locked: t.bool(), cards: t.u32(), conn: t.bool(),
+  rematch: t.bool(), here: t.bool(),    // end screen: asked for a rematch / still on the end screen
+  shown: t.i8(), auto: t.bool(),        // the card on show during the reveal (NONE otherwise)
+  lockedKind: t.i8(),                   // you and your teammate only: the locked card (NONE otherwise)
+  avatar: t.string(), frame: t.string(), skin: t.string(), back: t.string(),
+});
+const teamHandRow = t.row('TeamHandView', { id: t.u64(), kind: t.u8(), pos: t.u32(), mine: t.bool() });
+const teamLogRow = t.row('TeamRoundView', {
+  n: t.u32(), me: t.i8(), mate: t.i8(), oppL: t.i8(), oppR: t.i8(), us: t.u32(), them: t.u32(), sweep: t.string(), auto: t.u8(),
+});
+const teamTalkRow = t.row('TeamTalkView', { id: t.u64(), mine: t.bool(), body: t.string() });
+const teamRoomRow = t.row('TeamRoomView', {
+  code: t.string(), seat: t.u8(), name: t.string(), avatar: t.string(), frame: t.string(), isMe: t.bool(), isHost: t.bool(), online: t.bool(),
+});
+const teamInviteRow = t.row('TeamInviteView', { id: t.u64(), fromName: t.string(), avatar: t.string(), code: t.string() });
+
+/** The caller's team match and seat, if any. */
+function myTeam(ctx: any): { g: TeamGameRow; s: TeamSeatRow; seats: TeamSeatRow[] } | undefined {
+  const g = teamGameOf(ctx, ctx.sender);
+  if (!g) return undefined;
+  const seats = seatsOf(ctx, g.id);
+  const s = seats.find(x => !x.bot && x.who.isEqual(ctx.sender));
+  return s ? { g, s, seats } : undefined;
+}
+const relOf = (mine: number, seat: number) => (seat === mine ? 'me' : seat === mateOf(mine) ? 'mate' : seat === oppsOf(mine)[0] ? 'oppL' : 'oppR');
+function matchPointOf(g: TeamGameRow, us: number, them: number) {
+  if (g.over || (g.phase !== 'banner' && g.phase !== 'pick')) return '';
+  let after = 0;
+  for (let n = g.round + 1; n <= TEAM_ROUNDS; n++) after += roundMax(n);
+  const can = (x: number, y: number) => x + roundMax(g.round) - y > after;
+  const a = can(us, them), b = can(them, us);
+  return a && b ? 'both' : a ? 'us' : b ? 'them' : '';
+}
+
+/** Your 2v2 match, from your side. */
+export const myTeamMatch = spacetimedb.view({ name: 'my_team_match', public: true }, t.array(teamMatchRow), ctx => {
+  const m = myTeam(ctx);
+  if (!m) return [];
+  const { g, s } = m;
+  const a = teamOf(s.seat) === 0;
+  const us = a ? g.scoreA : g.scoreB, them = a ? g.scoreB : g.scoreA;
+  const shown = g.phase === 'reveal' || g.phase === 'result';
+  const myTeamNo = teamOf(s.seat);
+  return [{
+    gameId: g.id, mode: g.mode, phase: g.phase, seq: g.seq, deadline: g.deadline, phaseMs: g.phaseMs,
+    round: g.round, totalRounds: TEAM_ROUNDS, pickMs: TEAM_PICK_MS, mySeat: s.seat,
+    usScore: us, themScore: them,
+    usLast: shown ? (a ? g.lastA : g.lastB) : 0, themLast: shown ? (a ? g.lastB : g.lastA) : 0,
+    sweep: !shown || g.lastSweep < 0 ? '' : g.lastSweep === myTeamNo ? 'us' : 'them',
+    matchPoint: matchPointOf(g, us, them), double: g.round >= TEAM_ROUNDS,
+    over: g.over, endResult: g.over ? (g.winner === -1 ? 'draw' : g.winner === myTeamNo ? 'win' : 'loss') : '', endReason: g.reason,
+    xpGain: s.xp, coinGain: s.coins, youRematch: g.over && s.rematch,
+  }];
+});
+
+/** The four seats of your 2v2 match. Hidden cards stay hidden: only you and your teammate see a locked card. */
+export const myTeamSeats = spacetimedb.view({ name: 'my_team_seats', public: true }, t.array(teamSeatViewRow), ctx => {
+  const m = myTeam(ctx);
+  if (!m) return [];
+  const { g, s: me_, seats } = m;
+  const counts = [0, 0, 0, 0];
+  for (const c of ctx.db.teamHand.gameId.filter(g.id)) counts[c.seat]! += 1;
+  const shown = g.phase === 'reveal' || g.phase === 'result';
+  return seats.map(x => {
+    const rel = relOf(me_.seat, x.seat);
+    const own = rel === 'me' || rel === 'mate';
+    const lockedCard = own && g.phase === 'pick' && x.locked && x.sel !== 0n ? ctx.db.teamHand.id.find(x.sel) : undefined;
+    const look = x.bot && !x.left ? BOT_LOOK : lookFields(ctx, x.who);
+    return {
+      seat: x.seat, rel, name: x.name, bot: x.bot, left: x.left, ready: x.ready, locked: g.phase === 'pick' && x.locked,
+      cards: counts[x.seat]!, conn: x.conn, rematch: g.over && x.rematch, here: g.over && onTeamEnd(ctx, g, x),
+      shown: shown ? x.last : NONE, auto: shown && x.auto, lockedKind: lockedCard ? lockedCard.kind : NONE,
+      avatar: look.avatar, frame: look.frame, skin: look.skin, back: look.back,
+    };
+  });
+});
+
+/** Your cards, and your teammate's (teammates see each other's exact cards). */
+export const myTeamHand = spacetimedb.view({ name: 'my_team_hand', public: true }, t.array(teamHandRow), ctx => {
+  const m = myTeam(ctx);
+  if (!m) return [];
+  const out: any[] = [];
+  for (const c of ctx.db.teamHand.gameId.filter(m.g.id)) {
+    if (c.seat === m.s.seat) out.push({ id: c.id, kind: c.kind, pos: c.pos, mine: true });
+    else if (c.seat === mateOf(m.s.seat)) out.push({ id: c.id, kind: c.kind, pos: c.pos, mine: false });
+  }
+  return out;
+});
+
+/** The rounds played so far in your 2v2 match, from your side. */
+export const myTeamLog = spacetimedb.view({ name: 'my_team_log', public: true }, t.array(teamLogRow), ctx => {
+  const m = myTeam(ctx);
+  if (!m) return [];
+  const mine = m.s.seat, [l0, l1] = oppsOf(mine), a = teamOf(mine) === 0;
+  return teamLogs(ctx, m.g.id).map(l => ({
+    n: l.n, me: cardAt(l, mine), mate: cardAt(l, mateOf(mine)), oppL: cardAt(l, l0!), oppR: cardAt(l, l1!),
+    us: a ? l.ptsA : l.ptsB, them: a ? l.ptsB : l.ptsA, sweep: l.sweep < 0 ? '' : l.sweep === teamOf(mine) ? 'us' : 'them',
+    auto: ((l.auto >> mine) & 1) | (((l.auto >> mateOf(mine)) & 1) << 1) | (((l.auto >> l0!) & 1) << 2) | (((l.auto >> l1!) & 1) << 3),
+  }));
+});
+
+/** Team talk: your signals and your teammate's. */
+export const myTeamTalk = spacetimedb.view({ name: 'my_team_talk', public: true }, t.array(teamTalkRow), ctx => {
+  const m = myTeam(ctx);
+  if (!m) return [];
+  const out: any[] = [];
+  for (const x of ctx.db.teamTalk.gameId.filter(m.g.id)) if (teamOf(x.seat) === teamOf(m.s.seat)) out.push({ id: x.id, mine: x.seat === m.s.seat, body: x.body });
+  return out;
+});
+
+/** The team room you're in: who sits where. */
+export const myTeamRoom = spacetimedb.view({ name: 'my_team_room', public: true }, t.array(teamRoomRow), ctx => {
+  const rs = ctx.db.teamRoomSeat.identity.find(ctx.sender);
+  const r = rs ? ctx.db.teamRoom.code.find(rs.code) : undefined;
+  if (!rs || !r) return [];
+  return Array.from(ctx.db.teamRoomSeat.code.filter(rs.code), s => {
+    const pl = ctx.db.player.identity.find(s.identity);
+    const look = lookFields(ctx, s.identity);
+    return {
+      code: r.code, seat: s.seat, name: pl?.name ?? '?', avatar: look.avatar, frame: look.frame,
+      isMe: s.identity.isEqual(ctx.sender), isHost: r.host.isEqual(s.identity), online: (pl?.conns ?? 0) > 0,
+    };
+  });
+});
+
+/** Friends inviting you into their 2v2 team room right now. */
+export const myTeamInvites = spacetimedb.view({ name: 'my_team_invites', public: true }, t.array(teamInviteRow), ctx => {
+  const out: any[] = [];
+  for (const i of ctx.db.teamInvite.to.filter(ctx.sender)) {
+    const from = ctx.db.player.identity.find(i.from);
+    const inRoom = ctx.db.teamRoomSeat.identity.find(i.from);
+    if (!from || !ctx.db.teamRoom.code.find(i.code) || !inRoom || inRoom.code !== i.code) continue;
+    out.push({ id: i.id, fromName: from.name, avatar: lookFields(ctx, i.from).avatar, code: i.code });
+  }
+  return out;
 });

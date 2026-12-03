@@ -814,6 +814,27 @@ export type MyRecent = __Infer<typeof MyRecent>;
 export const MyStats = __t.object("MyStats", {});
 export type MyStats = __Infer<typeof MyStats>;
 
+export const MyTeamHand = __t.object("MyTeamHand", {});
+export type MyTeamHand = __Infer<typeof MyTeamHand>;
+
+export const MyTeamInvites = __t.object("MyTeamInvites", {});
+export type MyTeamInvites = __Infer<typeof MyTeamInvites>;
+
+export const MyTeamLog = __t.object("MyTeamLog", {});
+export type MyTeamLog = __Infer<typeof MyTeamLog>;
+
+export const MyTeamMatch = __t.object("MyTeamMatch", {});
+export type MyTeamMatch = __Infer<typeof MyTeamMatch>;
+
+export const MyTeamRoom = __t.object("MyTeamRoom", {});
+export type MyTeamRoom = __Infer<typeof MyTeamRoom>;
+
+export const MyTeamSeats = __t.object("MyTeamSeats", {});
+export type MyTeamSeats = __Infer<typeof MyTeamSeats>;
+
+export const MyTeamTalk = __t.object("MyTeamTalk", {});
+export type MyTeamTalk = __Infer<typeof MyTeamTalk>;
+
 export const MyTransfer = __t.object("MyTransfer", {});
 export type MyTransfer = __Infer<typeof MyTransfer>;
 
@@ -952,6 +973,13 @@ export const RankTimer = __t.object("RankTimer", {
   scheduledAt: __t.scheduleAt(),
 });
 export type RankTimer = __Infer<typeof RankTimer>;
+
+export const RateLimit = __t.object("RateLimit", {
+  key: __t.string(),
+  start: __t.u64(),
+  count: __t.u32(),
+});
+export type RateLimit = __Infer<typeof RateLimit>;
 
 export const RecentView = __t.object("RecentView", {
   name: __t.string(),
@@ -1135,6 +1163,216 @@ export const SweepTimer = __t.object("SweepTimer", {
   scheduledAt: __t.scheduleAt(),
 });
 export type SweepTimer = __Infer<typeof SweepTimer>;
+
+export const TeamGame = __t.object("TeamGame", {
+  id: __t.u64(),
+  mode: __t.string(),
+  phase: __t.string(),
+  seq: __t.u32(),
+  deadline: __t.timestamp(),
+  phaseMs: __t.u32(),
+  round: __t.u32(),
+  scoreA: __t.u32(),
+  scoreB: __t.u32(),
+  lastA: __t.u32(),
+  lastB: __t.u32(),
+  lastSweep: __t.i8(),
+  over: __t.bool(),
+  winner: __t.i8(),
+  reason: __t.string(),
+  createdAt: __t.timestamp(),
+});
+export type TeamGame = __Infer<typeof TeamGame>;
+
+export const TeamHand = __t.object("TeamHand", {
+  id: __t.u64(),
+  gameId: __t.u64(),
+  seat: __t.u8(),
+  kind: __t.u8(),
+  pos: __t.u32(),
+});
+export type TeamHand = __Infer<typeof TeamHand>;
+
+export const TeamHandView = __t.object("TeamHandView", {
+  id: __t.u64(),
+  kind: __t.u8(),
+  pos: __t.u32(),
+  mine: __t.bool(),
+});
+export type TeamHandView = __Infer<typeof TeamHandView>;
+
+export const TeamInvite = __t.object("TeamInvite", {
+  id: __t.u64(),
+  from: __t.identity(),
+  to: __t.identity(),
+  code: __t.string(),
+  at: __t.timestamp(),
+});
+export type TeamInvite = __Infer<typeof TeamInvite>;
+
+export const TeamInviteView = __t.object("TeamInviteView", {
+  id: __t.u64(),
+  fromName: __t.string(),
+  avatar: __t.string(),
+  code: __t.string(),
+});
+export type TeamInviteView = __Infer<typeof TeamInviteView>;
+
+export const TeamLog = __t.object("TeamLog", {
+  id: __t.u64(),
+  gameId: __t.u64(),
+  n: __t.u32(),
+  c0: __t.i8(),
+  c1: __t.i8(),
+  c2: __t.i8(),
+  c3: __t.i8(),
+  ptsA: __t.u32(),
+  ptsB: __t.u32(),
+  sweep: __t.i8(),
+  auto: __t.u8(),
+});
+export type TeamLog = __Infer<typeof TeamLog>;
+
+export const TeamMatchView = __t.object("TeamMatchView", {
+  gameId: __t.u64(),
+  mode: __t.string(),
+  phase: __t.string(),
+  seq: __t.u32(),
+  deadline: __t.timestamp(),
+  phaseMs: __t.u32(),
+  round: __t.u32(),
+  totalRounds: __t.u32(),
+  pickMs: __t.u32(),
+  mySeat: __t.u8(),
+  usScore: __t.u32(),
+  themScore: __t.u32(),
+  usLast: __t.u32(),
+  themLast: __t.u32(),
+  sweep: __t.string(),
+  matchPoint: __t.string(),
+  double: __t.bool(),
+  over: __t.bool(),
+  endResult: __t.string(),
+  endReason: __t.string(),
+  xpGain: __t.u32(),
+  coinGain: __t.u32(),
+  youRematch: __t.bool(),
+});
+export type TeamMatchView = __Infer<typeof TeamMatchView>;
+
+export const TeamMember = __t.object("TeamMember", {
+  identity: __t.identity(),
+  gameId: __t.u64(),
+});
+export type TeamMember = __Infer<typeof TeamMember>;
+
+export const TeamRoom = __t.object("TeamRoom", {
+  code: __t.string(),
+  host: __t.identity(),
+  at: __t.timestamp(),
+});
+export type TeamRoom = __Infer<typeof TeamRoom>;
+
+export const TeamRoomSeat = __t.object("TeamRoomSeat", {
+  identity: __t.identity(),
+  code: __t.string(),
+  seat: __t.u8(),
+});
+export type TeamRoomSeat = __Infer<typeof TeamRoomSeat>;
+
+export const TeamRoomView = __t.object("TeamRoomView", {
+  code: __t.string(),
+  seat: __t.u8(),
+  name: __t.string(),
+  avatar: __t.string(),
+  frame: __t.string(),
+  isMe: __t.bool(),
+  isHost: __t.bool(),
+  online: __t.bool(),
+});
+export type TeamRoomView = __Infer<typeof TeamRoomView>;
+
+export const TeamRoundView = __t.object("TeamRoundView", {
+  n: __t.u32(),
+  me: __t.i8(),
+  mate: __t.i8(),
+  oppL: __t.i8(),
+  oppR: __t.i8(),
+  us: __t.u32(),
+  them: __t.u32(),
+  sweep: __t.string(),
+  auto: __t.u8(),
+});
+export type TeamRoundView = __Infer<typeof TeamRoundView>;
+
+export const TeamSeat = __t.object("TeamSeat", {
+  id: __t.u64(),
+  gameId: __t.u64(),
+  seat: __t.u8(),
+  who: __t.identity(),
+  bot: __t.bool(),
+  left: __t.bool(),
+  name: __t.string(),
+  ready: __t.bool(),
+  sel: __t.u64(),
+  locked: __t.bool(),
+  last: __t.i8(),
+  auto: __t.bool(),
+  conn: __t.bool(),
+  dc: __t.timestamp(),
+  rematch: __t.bool(),
+  xp: __t.u32(),
+  coins: __t.u32(),
+});
+export type TeamSeat = __Infer<typeof TeamSeat>;
+
+export const TeamSeatView = __t.object("TeamSeatView", {
+  seat: __t.u8(),
+  rel: __t.string(),
+  name: __t.string(),
+  bot: __t.bool(),
+  left: __t.bool(),
+  ready: __t.bool(),
+  locked: __t.bool(),
+  cards: __t.u32(),
+  conn: __t.bool(),
+  rematch: __t.bool(),
+  here: __t.bool(),
+  shown: __t.i8(),
+  auto: __t.bool(),
+  lockedKind: __t.i8(),
+  avatar: __t.string(),
+  frame: __t.string(),
+  skin: __t.string(),
+  back: __t.string(),
+});
+export type TeamSeatView = __Infer<typeof TeamSeatView>;
+
+export const TeamTalk = __t.object("TeamTalk", {
+  id: __t.u64(),
+  gameId: __t.u64(),
+  seat: __t.u8(),
+  body: __t.string(),
+  at: __t.timestamp(),
+});
+export type TeamTalk = __Infer<typeof TeamTalk>;
+
+export const TeamTalkView = __t.object("TeamTalkView", {
+  id: __t.u64(),
+  mine: __t.bool(),
+  body: __t.string(),
+});
+export type TeamTalkView = __Infer<typeof TeamTalkView>;
+
+export const TeamTimer = __t.object("TeamTimer", {
+  scheduledId: __t.u64(),
+  scheduledAt: __t.scheduleAt(),
+  gameId: __t.u64(),
+  kind: __t.string(),
+  seat: __t.u8(),
+  seq: __t.u32(),
+});
+export type TeamTimer = __Infer<typeof TeamTimer>;
 
 export const Transfer = __t.object("Transfer", {
   code: __t.string(),

@@ -42,6 +42,13 @@ function setup() {
         test.withReducerTx(TestAuth.internal(), ctx => (mod.gameTick as any)(ctx, { arg: row }));
       } });
     }
+    for (const row of test.db.teamTimer.iter()) {
+      if (row.scheduledAt.tag !== 'Time' || (skipCleanup && row.kind === 'cleanup')) continue;
+      due.push({ at: row.scheduledAt.value.microsSinceUnixEpoch, run: () => {
+        test.db.teamTimer.scheduledId.delete(row.scheduledId);
+        test.withReducerTx(TestAuth.internal(), ctx => (mod.teamTick as any)(ctx, { arg: row }));
+      } });
+    }
     for (const row of test.db.queueTimer.iter()) {
       if (row.scheduledAt.tag !== 'Time') continue;
       due.push({ at: row.scheduledAt.value.microsSinceUnixEpoch, run: () => {
@@ -1652,5 +1659,326 @@ describe('guest names', () => {
     expect(new Set(names).size).toBe(1200);
     expect(names.every(n => /^Guest_\d{5,9}$/.test(n))).toBe(true);
     expect(names.filter(n => n.length === 11).length).toBeGreaterThan(1150); // nearly all keep 5 digits
+  });
+});
+
+// ---------- 2v2 team mode ----------
+describe('2v2 team mode', () => {
+  const v = (view: any, c: any, test: any) => (view as any)(test.viewContext(c.auth)) as any[];
+  function teamSetup(n = 4) {
+    const s = setup();
+    const { test, client, fireNext } = s;
+    const mk = (sub: string, name: string) => {
+      const c = client(sub);
+      c.call(mod.claimName, { name });
+      c.qualify();
+      return Object.assign(c, {
+        tm: () => v(mod.myTeamMatch, c, test)[0],
+        seats: () => v(mod.myTeamSeats, c, test).sort((a, b) => a.seat - b.seat),
+        rel: (r: string) => v(mod.myTeamSeats, c, test).find(x => x.rel === r),
+        thand: () => v(mod.myTeamHand, c, test).filter(x => x.mine).sort((a, b) => a.pos - b.pos),
+        mateHand: () => v(mod.myTeamHand, c, test).filter(x => !x.mine),
+        tlog: () => v(mod.myTeamLog, c, test).sort((a, b) => a.n - b.n),
+        talk: () => v(mod.myTeamTalk, c, test),
+        room: () => v(mod.myTeamRoom, c, test).sort((a, b) => a.seat - b.seat),
+        invites: () => v(mod.myTeamInvites, c, test),
+      });
+    };
+    const ps = ['ann', 'ben', 'cat', 'dan'].slice(0, n).map(name => mk(name, name));
+    /** Everyone readies up and plays their first card until the match is over. */
+    const teamPlayOut = (players: typeof ps, each?: () => void) => {
+      for (let i = 0; i < 3000; i++) {
+        if (players.every(p => !p.tm() || p.tm().over)) return;
+        for (const p of players) {
+          const g = p.tm();
+          if (!g || g.over) continue;
+          if (g.phase === 'prep' && !p.rel('me').ready) p.call(mod.teamReady);
+          if (g.phase === 'pick' && !p.rel('me').locked && p.thand().length) { p.call(mod.teamSelect, { cardId: p.thand()[0].id }); p.call(mod.teamLockIn); }
+        }
+        each?.();
+        if (!fireNext()) throw new Error('team game stalled: no timers pending');
+      }
+      throw new Error('team game did not finish');
+    };
+    /** Runs timers until the match reaches a phase. */
+    const until = (p: any, phase: string) => { for (let i = 0; i < 50 && p.tm()?.phase !== phase; i++) fireNext(); expect(p.tm().phase).toBe(phase); };
+    /** ann hosts; the others join in order, so seats 0..3 are ann, ben, cat, dan. */
+    const fullRoom = () => {
+      ps[0]!.call(mod.createTeamRoom);
+      const code = ps[0]!.room()[0].code;
+      for (const p of ps.slice(1)) p.call(mod.joinTeamRoom, { code });
+      return code;
+    };
+    return { ...s, ps, teamPlayOut, until, fullRoom };
+  }
+
+  it('fills a team room from the host\'s team first, lets players move, and only the host starts', () => {
+    const { ps, fullRoom } = teamSetup();
+    const [ann, ben, cat, dan] = ps as [any, any, any, any];
+    ann.call(mod.createTeamRoom);
+    const code = ann.room()[0].code;
+    expect(code).toMatch(/^[A-Z2-9]{5}$/);
+    ben.call(mod.joinTeamRoom, { code: code.toLowerCase() });
+    expect(ann.room().map((r: any) => [r.seat, r.name, r.isHost])).toEqual([[0, 'ann', true], [1, 'ben', false]]);
+    expect(() => cat.call(mod.moveTeamSeat, { seat: 1 })).toThrow('not in a team room');
+    cat.call(mod.joinTeamRoom, { code });
+    expect(() => cat.call(mod.moveTeamSeat, { seat: 1 })).toThrow('taken');
+    cat.call(mod.moveTeamSeat, { seat: 3 });
+    dan.call(mod.joinTeamRoom, { code });
+    expect(dan.room().find((r: any) => r.isMe).seat).toBe(2);
+    expect(() => ben.call(mod.startTeamMatch)).toThrow('Only the host');
+    const extra = Object.assign(ps[0]!, {});
+    void extra; void fullRoom;
+    expect(() => ann.call(mod.joinRoom, { code })).toThrow('Room not found'); // a team code is not a 1v1 room
+    ann.call(mod.startTeamMatch);
+    expect(ann.room()).toEqual([]);
+    for (const p of ps) expect(p.tm()).toMatchObject({ mode: 'team', phase: 'intro', round: 1, usScore: 0, themScore: 0 });
+    expect(ann.seats().map((s: any) => [s.name, s.rel, s.bot, s.cards])).toEqual([
+      ['ann', 'me', false, 10], ['ben', 'mate', false, 10], ['dan', 'oppL', false, 10], ['cat', 'oppR', false, 10],
+    ]);
+  });
+
+  it('refuses guests and unqualified players, and blocks 1v1 while in a team match', () => {
+    const { client, ps, fullRoom } = teamSetup();
+    const g = client('guest');
+    g.call(mod.finishTutorial);
+    expect(() => g.call(mod.createTeamRoom)).toThrow('Create an account');
+    const n = client('newbie');
+    n.call(mod.claimName, { name: 'newbie' });
+    expect(() => n.call(mod.startTeamBots)).toThrow('Finish the tutorial');
+    expect(() => n.call(mod.joinTeamRoom, { code: 'ZZZZZ' })).toThrow('Finish the tutorial');
+    const code = fullRoom();
+    expect(() => n.call(mod.joinTeamRoom, { code })).toThrow();
+    ps[0]!.call(mod.startTeamMatch);
+    expect(() => ps[1]!.call(mod.joinQueue)).toThrow('already in a game');
+    expect(() => ps[1]!.call(mod.createRoom)).toThrow('already in a game');
+    expect(() => ps[1]!.call(mod.startTeamBots)).toThrow('already in a game');
+  });
+
+  it('starts a room with empty seats filled by labelled bots; one human team means half rewards', () => {
+    const { ps, teamPlayOut } = teamSetup(3);
+    const [ann, ben, cat] = ps as [any, any, any];
+    ann.call(mod.createTeamRoom);
+    ben.call(mod.joinTeamRoom, { code: ann.room()[0].code });
+    ann.call(mod.startTeamMatch);
+    expect(ann.tm().mode).toBe('teambots'); // ann and ben against two bots
+    expect(ann.seats().filter((s: any) => s.bot).map((s: any) => s.name).every((n: string) => n.endsWith('_bot'))).toBe(true);
+    teamPlayOut([ann, ben]);
+    const end = ann.tm();
+    const full = end.endResult === 'win' ? 30 : end.endResult === 'draw' ? 15 : 10;
+    expect(end.xpGain).toBe(Math.round(full * 0.5));
+    ann.call(mod.leaveTeamGame); ben.call(mod.leaveTeamGame);
+    // across the table instead: people on both teams, full rewards
+    ann.call(mod.createTeamRoom);
+    cat.call(mod.joinTeamRoom, { code: ann.room()[0].code });
+    cat.call(mod.moveTeamSeat, { seat: 2 });
+    ann.call(mod.startTeamMatch);
+    expect(ann.tm().mode).toBe('team');
+    expect(ann.rel('oppL')).toMatchObject({ name: 'cat', bot: false });
+  });
+
+  it('scores each card against both opponents, +2 for a sweep and ×2 in the last round', () => {
+    const { ps, teamPlayOut, fullRoom } = teamSetup();
+    fullRoom();
+    ps[0]!.call(mod.startTeamMatch);
+    let sawMatchPoint = false;
+    teamPlayOut(ps, () => { const g = ps[0]!.tm(); if (g && g.round === 10 && (g.phase === 'banner' || g.phase === 'pick')) sawMatchPoint ||= g.matchPoint !== '' && g.double; });
+    const beats = (a: number, b: number) => (a - b + 3) % 3 === 1;
+    for (const p of ps) {
+      const logs = p.tlog();
+      expect(logs.length).toBe(10);
+      let us = 0, them = 0;
+      for (const l of logs) {
+        let w = 0, lo = 0;
+        for (const x of [l.me, l.mate]) for (const y of [l.oppL, l.oppR]) { if (beats(x, y)) w++; else if (beats(y, x)) lo++; }
+        const mult = l.n === 10 ? 2 : 1;
+        expect(l.sweep).toBe(w === 4 ? 'us' : lo === 4 ? 'them' : '');
+        expect(l.us).toBe((w + (w === 4 ? 2 : 0)) * mult);
+        expect(l.them).toBe((lo + (lo === 4 ? 2 : 0)) * mult);
+        us += l.us; them += l.them;
+      }
+      const end = p.tm();
+      expect(end).toMatchObject({ over: true, usScore: us, themScore: them, endReason: 'points' });
+      expect(end.endResult).toBe(us > them ? 'win' : us < them ? 'loss' : 'draw');
+    }
+    expect(sawMatchPoint).toBe(true);
+    // both teams' views agree
+    expect(ps[0]!.tm().usScore).toBe(ps[2]!.tm().themScore);
+    expect(ps[1]!.tm().endResult).toBe(ps[0]!.tm().endResult);
+  });
+
+  it('shows your teammate\'s cards and locked card, and hides the other team\'s', () => {
+    const { ps, until, fullRoom } = teamSetup();
+    fullRoom();
+    ps[0]!.call(mod.startTeamMatch);
+    const [ann, ben, cat] = ps as [any, any, any];
+    expect(ann.mateHand().length).toBe(10);
+    expect(ann.mateHand().map((c: any) => c.id).sort()).toEqual(ben.thand().map((c: any) => c.id).sort());
+    until(ann, 'pick');
+    ben.call(mod.teamSelect, { cardId: ben.thand()[0].id });
+    expect(ann.rel('mate')).toMatchObject({ locked: false, lockedKind: -2 }); // selected is not locked
+    ben.call(mod.teamLockIn);
+    cat.call(mod.teamSelect, { cardId: cat.thand()[0].id }); cat.call(mod.teamLockIn);
+    expect(ann.rel('mate')).toMatchObject({ locked: true, lockedKind: ben.thand()[0].kind });
+    const opp = ann.seats().find((s: any) => s.name === 'cat');
+    expect(opp).toMatchObject({ locked: true, lockedKind: -2, shown: -2 }); // the other team: locked, card hidden
+    expect(cat.rel('oppL').lockedKind).toBe(-2);
+    expect(cat.rel('oppR').lockedKind).toBe(-2);
+    // cards only show once the round is revealed
+    until(ann, 'reveal');
+    expect(ann.seats().every((s: any) => s.shown >= 0)).toBe(true);
+  });
+
+  it('plays a random card for anyone too slow, and finishes when nobody locks in', () => {
+    const { ps, fireNext, fullRoom } = teamSetup();
+    fullRoom();
+    ps[0]!.call(mod.startTeamMatch);
+    for (let i = 0; i < 400 && !ps[0]!.tm().over; i++) fireNext();
+    expect(ps[0]!.tm()).toMatchObject({ over: true, endReason: 'points' });
+    expect(ps[0]!.tlog().every((l: any) => l.auto === 15)).toBe(true);
+  });
+
+  it('lets only teammates see team talk, and only the fixed signals', () => {
+    const { ps, fullRoom } = teamSetup();
+    fullRoom();
+    ps[0]!.call(mod.startTeamMatch);
+    const [ann, ben, cat] = ps as [any, any, any];
+    ann.call(mod.sendTeamTalk, { body: 'Go paper' });
+    expect(() => ann.call(mod.sendTeamTalk, { body: 'Go rock' })).toThrow('Wait a moment');
+    expect(() => ben.call(mod.sendTeamTalk, { body: 'hello there' })).toThrow('signals');
+    expect(ben.talk()).toEqual([expect.objectContaining({ mine: false, body: 'Go paper' })]);
+    expect(ann.talk()).toEqual([expect.objectContaining({ mine: true, body: 'Go paper' })]);
+    expect(cat.talk()).toEqual([]);
+  });
+
+  it('puts a bot in for a player who quits: they get the loss and a quit, the others play on', () => {
+    const { test, ps, teamPlayOut, until, fullRoom } = teamSetup();
+    fullRoom();
+    ps[0]!.call(mod.startTeamMatch);
+    const [ann, ben, cat, dan] = ps as [any, any, any, any];
+    until(ann, 'pick');
+    const before = ben.me().losses;
+    ben.call(mod.leaveTeamMatch);
+    expect(ben.tm()).toBeUndefined();
+    expect(ben.me().losses).toBe(before + 1);
+    expect(test.db.quitRate.identity.find(ben.me().identity)).toMatchObject({ quits: 1 });
+    expect(ann.rel('mate')).toMatchObject({ name: 'ben', bot: true, left: true });
+    ben.call(mod.joinQueue); // free to play again straight away
+    ben.call(mod.leaveQueue);
+    teamPlayOut([ann, cat, dan]);
+    expect(ann.tm().over).toBe(true);
+    expect(ben.me().losses).toBe(before + 1); // not counted twice
+  });
+
+  it('replaces a player who stays disconnected for 15 seconds, but not one who returns', () => {
+    const { test, ps, fireNext, until, fullRoom } = teamSetup();
+    fullRoom();
+    ps[0]!.call(mod.startTeamMatch);
+    const [ann, , cat] = ps as [any, any, any];
+    until(ann, 'prep');
+    const before = cat.me().losses;
+    cat.call(mod.onDisconnect);
+    expect(ann.rel('oppL')).toMatchObject({ name: 'cat', conn: false });
+    test.clock.advance(TimeDuration.fromMillis(5000));
+    cat.call(mod.onConnect);
+    expect(ann.rel('oppL').conn).toBe(true);
+    expect([...test.db.teamTimer.iter()].some(tm => tm.kind === 'dc')).toBe(false);
+    cat.call(mod.onDisconnect);
+    for (let i = 0; i < 20 && !ann.rel('oppL').bot; i++) fireNext();
+    expect(ann.rel('oppL')).toMatchObject({ bot: true, left: true });
+    expect(cat.me().losses).toBe(before + 1);
+    expect(ann.tm().over).toBe(false);
+  });
+
+  it('keeps a team room through a dropped connection', () => {
+    const { ps } = teamSetup(2);
+    const [ann, ben] = ps as [any, any];
+    ann.call(mod.createTeamRoom);
+    ben.call(mod.joinTeamRoom, { code: ann.room()[0].code });
+    ben.call(mod.onDisconnect);
+    expect(ann.room().find((r: any) => r.name === 'ben')).toMatchObject({ online: false });
+    ann.call(mod.startTeamMatch); // an offline player's seat goes to a bot
+    expect(ann.tm().mode).toBe('teambots');
+    expect(ann.rel('mate').bot).toBe(true);
+  });
+
+  it('passes the room on when the host leaves, and closes it when everyone has gone', () => {
+    const { test, ps } = teamSetup(2);
+    const [ann, ben] = ps as [any, any];
+    ann.call(mod.createTeamRoom);
+    ben.call(mod.joinTeamRoom, { code: ann.room()[0].code });
+    ann.call(mod.leaveTeamRoom);
+    expect(ben.room()).toEqual([expect.objectContaining({ name: 'ben', isHost: true })]);
+    ben.call(mod.createRoom); // starting something else leaves the team room
+    expect(ben.room()).toEqual([]);
+    expect(test.db.teamRoom.count()).toBe(0n);
+  });
+
+  it('invites friends into your team room', () => {
+    const { ps } = teamSetup(3);
+    const [ann, ben, cat] = ps as [any, any, any];
+    ann.call(mod.addFriend, { name: 'ben' }); ben.call(mod.addFriend, { name: 'ann' });
+    expect(() => ann.call(mod.inviteToTeam, { other: cat.me().identity })).toThrow('only invite friends');
+    ann.call(mod.inviteToTeam, { other: ben.me().identity });
+    const code = ann.room()[0].code;
+    expect(ben.invites()).toEqual([expect.objectContaining({ fromName: 'ann', code })]);
+    expect(cat.invites()).toEqual([]);
+    ben.call(mod.joinTeamRoom, { code });
+    expect(ben.invites()).toEqual([]);
+    expect(ann.room().length).toBe(2);
+  });
+
+  it('plays 2v2 against bots with a bot teammate, and rematches straight away', () => {
+    const { ps, teamPlayOut } = teamSetup(1);
+    const ann = ps[0] as any;
+    ann.call(mod.startTeamBots);
+    expect(ann.tm().mode).toBe('teambots');
+    expect(ann.seats().map((s: any) => s.bot)).toEqual([false, true, true, true]);
+    teamPlayOut([ann]);
+    const first = ann.tm().gameId;
+    expect(ann.me().wins + ann.me().losses + ann.me().draws).toBe(2); // the practice match and this one
+    ann.call(mod.teamRematch);
+    expect(ann.tm()).toMatchObject({ over: false, mode: 'teambots' });
+    expect(ann.tm().gameId).not.toBe(first);
+  });
+
+  it('rematches with both teams kept together once everyone still there asks', () => {
+    const { ps, teamPlayOut, fullRoom } = teamSetup();
+    fullRoom();
+    ps[0]!.call(mod.startTeamMatch);
+    teamPlayOut(ps);
+    const [ann, ben, cat, dan] = ps as [any, any, any, any];
+    const seatsBefore = ann.seats().map((s: any) => s.name);
+    ann.call(mod.teamRematch); ben.call(mod.teamRematch); cat.call(mod.teamRematch);
+    expect(ann.tm().over).toBe(true);
+    expect(ann.rel('me').rematch).toBe(true);
+    dan.call(mod.leaveTeamGame); // dan goes home: his seat becomes a bot
+    ann.call(mod.teamRematch);
+    expect(ann.tm()).toMatchObject({ over: false, mode: 'team' });
+    expect(ann.seats().map((s: any) => s.name).slice(0, 3)).toEqual(seatsBefore.slice(0, 3));
+    expect(ann.seats()[3].name).toMatch(/_bot$/);
+    expect(dan.tm()).toBeUndefined();
+  });
+
+  it('keeps 2v2 matches in each player\'s history', () => {
+    const { test, ps, teamPlayOut, fullRoom } = teamSetup();
+    fullRoom();
+    ps[0]!.call(mod.startTeamMatch);
+    teamPlayOut(ps);
+    const h = ((mod.myHistory as any)(test.viewContext(ps[0]!.auth)) as any[]).find(x => x.mode === 'team');
+    expect(h).toMatchObject({ opp: 'cat & dan', ratingChange: 0 });
+    expect(h.cards.length).toBe(10);
+  });
+
+  it('cleans a finished team match up after 10 minutes', () => {
+    const { test, ps, teamPlayOut, fireNext } = teamSetup(1);
+    ps[0]!.call(mod.startTeamBots);
+    teamPlayOut(ps);
+    expect(test.db.teamGame.count()).toBe(1n);
+    while (fireNext(false));
+    expect(test.db.teamGame.count()).toBe(0n);
+    expect(test.db.teamSeat.count()).toBe(0n);
+    expect(test.db.teamMember.count()).toBe(0n);
+    expect(ps[0]!.tm()).toBeUndefined();
   });
 });

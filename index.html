@@ -138,6 +138,15 @@
       <div class="lbSpacer"></div>
       <!-- the match type and Play stay pinned above the bottom bar, so they are always on screen -->
       <div class="playDock">
+        <div class="sideSw" id="sideSw" role="tablist" aria-label="1v1 or 2v2">
+          <button type="button" data-side="1v1" role="tab">1v1</button>
+          <button type="button" data-side="2v2" role="tab">2v2 <em>NEW</em></button>
+        </div>
+        <div class="modes4 modes3 hide" id="modes2" role="tablist" aria-label="2v2 match type">
+          <button type="button" class="m-team" data-mode2="team" role="tab"><span class="mIc" data-icon="mTeam"></span>Team room<span class="mLock" data-icon="lock"></span></button>
+          <button type="button" class="m-quick soon" data-mode2="quick" role="tab" disabled><span class="mIc" data-icon="mCasual"></span>Quick match<em class="soonTag">Soon</em></button>
+          <button type="button" class="m-bots" data-mode2="bots" role="tab"><span class="mIc" data-icon="mBot"></span>Vs bots<span class="mLock" data-icon="lock"></span></button>
+        </div>
         <div class="modes4" id="modes" role="tablist" aria-label="Match type">
           <button type="button" class="m-ranked" data-mode="ranked" role="tab"><span class="mIc" data-icon="mRanked"></span>Ranked<span class="mLock" data-icon="lock"></span></button>
           <button type="button" class="m-casual" data-mode="casual" role="tab"><span class="mIc" data-icon="mCasual"></span>Unranked<span class="mLock" data-icon="lock"></span></button>
